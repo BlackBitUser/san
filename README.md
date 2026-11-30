@@ -83,10 +83,6 @@ con más detalle. Cópialo a tu carpeta de `san` y ábrelo con `Ctrl + o`.
 Si algo no va bien, prueba antes en otra terminal: no todas admiten las
 combinaciones de teclas empleadas.
 
-## Agradecimientos
-
-A Linus Torvalds y a todas las personas que hacen posible el mundo Linux.
-
 El código está escrito al 100 % con IA.
 
 ## Licencia
