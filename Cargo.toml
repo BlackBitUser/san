@@ -1,0 +1,11 @@
+[package]
+name = "san"
+version = "26.11.0"
+edition = "2024"
+
+[dependencies]
+arboard = { version = "3.7.0", default-features = false }
+ratatui = "0.29"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+unicode-width = "0.2.0"
