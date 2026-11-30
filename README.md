@@ -22,17 +22,7 @@ Al guardar las notas en SQLite, se pueden explorar con cualquier herramienta
 
 ## Qué hace
 
-- **Tres paneles**: la estructura de ramas, las notas de la rama y la nota.
-- **Ramas** con su propio icono, que se pueden añadir, editar, trasladar,
-  duplicar y eliminar.
-- **Notas** con un editor sencillo (selección, portapapeles, deshacer) y
-  fechas de creación y de modificación.
-- **Selección múltiple** de notas para moverlas, duplicarlas o eliminarlas.
-- **Papelera** (*Eliminadas*) para recuperar lo borrado.
-- **Búsqueda** en todas las notas (F8).
-- **Ajustes** por almacén: descripción, tamaño de los paneles y colores, que
-  se pueden exportar e importar.
-- **Ayuda** en cada panel con `Ctrl + a`.
+- Guarda tus notas.
 
 ## Instalación
 
