@@ -61,20 +61,6 @@ crea si no existe:
 - Linux: `/home/<tu_usuario>/san/`
 - Windows: `C:\Users\<tu_usuario>\san\`
 
-```
-san --help       Display this help.
-san --ayuda      Muestra esta ayuda.
-san              Inicia 'san' en su ruta por defecto.
-san .            Inicia 'san' en la ruta en curso.
-san --rutadb     Inicia 'san' en la ruta indicada.
-                 san --rutadb=/ruta_completa/carpeta_elegida/
-san --ficherodb  Inicia 'san' abriendo el fichero indicado de la ruta indicada.
-                 san --ficherodb=/ruta_completa/carpeta_elegida/fichero_elegido.db
-san --arboldb    Dibuja en la terminal la estructura de las ramas.
-                 san --arboldb=/ruta_completa/carpeta_elegida/fichero_elegido.db
-                 san --arboldb=fichero_elegido.db
-```
-
 ![La nota de Leeme.db con los parámetros que acepta san](capturas/parametros.png)
 
 ## Capturas
