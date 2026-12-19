@@ -7,6 +7,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::config;
 use crate::database;
+use crate::teclas;
 use crate::tree::{
     self,
     NodoArbol,
@@ -1275,6 +1276,35 @@ impl ExportarAjustes {
 }
 
 // ======================================================
+// Panel "Exportar rama" (Ctrl + e en Estructura): como
+// "Exportar ajustes", solo con el nombre del fichero (la
+// extensión .san.json se añade sola) y en la carpeta de
+// san. Empieza con el nombre de la rama. Si el fichero ya
+// existe, el primer Enter avisa y el segundo lo
+// sobrescribe.
+// ======================================================
+
+pub struct ExportarRama {
+    pub id_arbol: i64,
+    pub rama: String,
+    pub nombre: CampoTexto,
+    pub avisado: Option<String>,
+}
+
+impl ExportarRama {
+
+    pub fn editar(&mut self, accion: impl FnOnce(&mut CampoTexto)) {
+        accion(&mut self.nombre);
+    }
+
+    pub fn escribir(&mut self, c: char, sobrescribir: bool) {
+        if !c.is_control() && !database::CARACTERES_PROHIBIDOS.contains(c) {
+            self.editar(|campo| campo.insertar(c, sobrescribir));
+        }
+    }
+}
+
+// ======================================================
 // Colores del selector, en COLUMNAS_SELECTOR columnas:
 // en cada fila el color y su versión clara.
 // ======================================================
@@ -1642,6 +1672,11 @@ impl Ajustes {
 pub enum UsoSelector {
     AbrirBd,
     ImportarAjustes,
+    //
+    // Ctrl + l en Estructura: los .san.json, para
+    // importarlos dentro de la rama con ese ID_ARBOL.
+    //
+    ImportarRama(i64),
 }
 
 pub struct BdDisponible {
@@ -2209,6 +2244,7 @@ pub struct App {
     pub formulario_rama: Option<FormularioRama>,
     pub eliminar_rama: Option<EliminarRama>,
     pub formulario_bd: Option<FormularioBd>,
+    pub exportar_rama: Option<ExportarRama>,
     pub ajustes: Option<Ajustes>,
     pub selector_bd: Option<SelectorBd>,
     pub aviso_bd: Option<AvisoBd>,
@@ -2333,9 +2369,28 @@ pub struct NotaVista {
     pub desplazamiento: usize,
     pub filas: usize,
     pub total: usize,
+    //
+    // Texto con cursor y selección, en solo lectura (el
+    // mismo AreaTexto del editor): en el panel "Vista de
+    // la Nota" se mueve el cursor, se selecciona con Shift
+    // y se copia con Ctrl + c. Lleva su propio scroll; el
+    // de arriba lo usa la vista de los resultados de F8.
+    //
+    pub area: AreaTexto,
 }
 
 impl NotaVista {
+
+    pub fn new(id_nota: i64, texto: String) -> Self {
+        Self {
+            id_nota,
+            area: AreaTexto::desde(&texto),
+            texto,
+            desplazamiento: 0,
+            filas: 1,
+            total: 0,
+        }
+    }
 
     // Última fila en la que puede empezar la vista.
     pub fn desplazamiento_maximo(&self) -> usize {
@@ -2365,6 +2420,7 @@ impl App {
             formulario_rama: None,
             eliminar_rama: None,
             formulario_bd: None,
+            exportar_rama: None,
             ajustes: None,
             selector_bd: None,
             aviso_bd: None,
@@ -2457,8 +2513,9 @@ impl App {
 
         if bases.is_empty() {
             self.mensaje = Some(format!(
-                "{} No hay ninguna base de datos. Usa (Ctrl + n) para crear una nueva.",
-                config::ICONO_ELIMINAR_RAMA
+                "{} No hay ninguna base de datos. Usa ({}) para crear una nueva.",
+                config::ICONO_ELIMINAR_RAMA,
+                teclas::NUEVA_BD.texto()
             ));
             self.mensaje_solo = true;
             return;
@@ -2874,21 +2931,24 @@ impl App {
 
         self.mensaje = Some(if leidos.version != config::VERSION_SAN {
             format!(
-                "{} Importados de la versión {} de san. Ctrl + a para aplicarlos.",
+                "{} Importados de la versión {} de san. {} para aplicarlos.",
                 config::ICONO_ELIMINAR_RAMA,
-                if leidos.version.is_empty() { "?" } else { &leidos.version }
+                if leidos.version.is_empty() { "?" } else { &leidos.version },
+                teclas::APLICAR_AJUSTES.texto()
             )
         } else if no_validos > 0 {
             format!(
-                "{} Importados; {} valor(es) no válidos se han ignorado. Ctrl + a para aplicarlos.",
+                "{} Importados; {} valor(es) no válidos se han ignorado. {} para aplicarlos.",
                 config::ICONO_ELIMINAR_RAMA,
-                no_validos
+                no_validos,
+                teclas::APLICAR_AJUSTES.texto()
             )
         } else {
             format!(
-                "{} Ajustes importados de '{}'. Ctrl + a para aplicarlos.",
+                "{} Ajustes importados de '{}'. {} para aplicarlos.",
                 config::ICONO_OK,
-                fichero
+                fichero,
+                teclas::APLICAR_AJUSTES.texto()
             )
         });
         self.mensaje_solo = true;
@@ -3099,6 +3159,7 @@ impl App {
             || self.selector_bd.is_some()
             || self.ajustes.is_some()
             || self.formulario_bd.is_some()
+            || self.exportar_rama.is_some()
             || self.eliminar_nota.is_some()
             || self.eliminar_rama.is_some()
             || self.formulario_rama.is_some()
@@ -3226,6 +3287,7 @@ impl App {
         }
 
         if self.formulario_bd.is_some()
+            || self.exportar_rama.is_some()
             || self.eliminar_nota.is_some()
             || self.eliminar_rama.is_some()
             || self.formulario_rama.is_some()
@@ -3238,11 +3300,82 @@ impl App {
         // recorren Notas).
         //
         if self.panel_activo == PanelActivo::VistaNota {
-            self.desplazar(|actual, _| texto(actual));
+            //
+            // Como en el editor: se desplaza el texto sin
+            // mover el cursor (el dibujo lo limita al final).
+            //
+            if let Some(vista) = self.nota_vista.as_mut() {
+                vista.area.seguir_cursor = false;
+                vista.area.desplazamiento = texto(vista.area.desplazamiento);
+            }
         } else if abajo {
             self.mover_abajo();
         } else {
             self.mover_arriba();
+        }
+    }
+
+    // ======================================================
+    // Vista de la Nota en solo lectura (desde el
+    // 18.12.2026): cursor y selección como en el editor,
+    // pero sin poder cambiar nada. `accion` mueve el
+    // cursor; con `extender` (Shift) se selecciona.
+    // ======================================================
+
+    pub fn mover_vista(&mut self, extender: bool, accion: impl FnOnce(&mut AreaTexto)) {
+        let Some(vista) = self.nota_vista.as_mut() else {
+            return;
+        };
+
+        let area = &mut vista.area;
+
+        area.seguir_cursor = true;
+        area.preparar_movimiento(extender);
+        accion(area);
+    }
+
+    //
+    // ↑ en la primera fila de "Vista de la Nota" (sin
+    // Shift): sube al panel Notas. Devuelve true si lo ha
+    // hecho.
+    //
+    pub fn subir_desde_vista(&mut self) -> bool {
+        let Some(vista) = self.nota_vista.as_ref() else {
+            return false;
+        };
+
+        let area = &vista.area;
+        let filas = area.filas(area.ancho);
+        let (fila_cursor, _) = area.posicion_cursor(&filas);
+
+        if fila_cursor != 0 {
+            return false;
+        }
+
+        self.panel_anterior();
+        true
+    }
+
+    //
+    // Ctrl + c en "Vista de la Nota": copia la selección;
+    // sin selección copia la nota entera (punto 27 b).
+    //
+    pub fn copiar_vista(&mut self) {
+        let Some(texto) = self.nota_vista.as_ref().map(|vista| {
+            vista
+                .area
+                .texto_seleccionado()
+                .unwrap_or_else(|| vista.area.texto())
+        }) else {
+            return;
+        };
+
+        let resultado = self
+            .portapapeles()
+            .and_then(|portapapeles| portapapeles.set_text(texto));
+
+        if let Err(e) = resultado {
+            self.error_portapapeles(e);
         }
     }
 
@@ -3341,15 +3474,10 @@ impl App {
             }
 
             //
-            // Vista de la Nota: se desplaza el texto (no hay
-            // selección).
+            // Vista de la Nota: las teclas mueven el cursor
+            // (ver mover_vista); aquí no se llega.
             //
-            PanelActivo::VistaNota => {
-                if let Some(vista) = self.nota_vista.as_mut() {
-                    let nuevo = destino(vista.desplazamiento, vista.filas.max(1));
-                    vista.desplazamiento = nuevo.min(vista.desplazamiento_maximo());
-                }
-            }
+            PanelActivo::VistaNota => {}
         }
     }
 
@@ -3397,13 +3525,7 @@ impl App {
         match tree::cargar_texto_nota(id_nota) {
 
             Ok(texto) => {
-                self.nota_vista = Some(NotaVista {
-                    id_nota,
-                    texto,
-                    desplazamiento: 0,
-                    filas: 1,
-                    total: 0,
-                });
+                self.nota_vista = Some(NotaVista::new(id_nota, texto));
             }
 
             Err(e) => {
@@ -3438,7 +3560,7 @@ impl App {
     }
 
     //
-    // Nota sobre la que actúan Del y Ctrl + t: en Notas la
+    // Nota sobre la que actúan Del y Ctrl + t (solo en Notas): en Notas la
     // seleccionada; en "Vista de la Nota", la que se ve.
     //
     fn nota_objetivo(&self) -> Option<&Nota> {
@@ -3682,6 +3804,271 @@ impl App {
     // ======================================================
     // Editar rama (Ctrl + r, panel Estructura)
     // ======================================================
+
+    // ======================================================
+    // Exportar rama (Ctrl + e en Estructura): ver
+    // ExportarRama y tree::exportar_rama. 'Eliminadas' y
+    // lo que hay en ella no se exporta.
+    // ======================================================
+
+    pub fn abrir_exportar_rama(&mut self) {
+        let Some(nodo) = self.nodo_seleccionado() else {
+            return;
+        };
+
+        if nodo.es_eliminadas || nodo.en_eliminadas {
+            self.mensaje = Some(format!(
+                "{} No se pueden exportar ramas de la papelera.",
+                config::ICONO_ELIMINAR_RAMA
+            ));
+            self.mensaje_solo = true;
+            return;
+        }
+
+        //
+        // El nombre de la rama, sin los caracteres que no
+        // valen en un nombre de fichero. Con 'root', el de
+        // la base de datos activa.
+        //
+        let base = if nodo.id_arbol == tree::ID_ARBOL_ROOT {
+            database::bd_activa()
+                .map(|ruta| database::nombre_bd(&ruta))
+                .unwrap_or_else(|| nodo.texto.clone())
+        } else {
+            nodo.texto.clone()
+        };
+
+        //
+        // Sin puntos ni espacios al principio ni al final
+        // ("Recetas." -> "Recetas"): el nombre ya lleva la
+        // extensión detrás.
+        //
+        let limpio = |texto: &str| -> String {
+            texto
+                .trim_matches(|c: char| c == '.' || c.is_whitespace())
+                .to_string()
+        };
+
+        let nombre: String = limpio(
+            &limpio(
+                &base
+                    .chars()
+                    .filter(|c| !c.is_control() && !database::CARACTERES_PROHIBIDOS.contains(*c))
+                    .collect::<String>(),
+            )
+            .chars()
+            .take(EXPORTAR_MAX_NOMBRE)
+            .collect::<String>(),
+        );
+
+        self.exportar_rama = Some(ExportarRama {
+            id_arbol: nodo.id_arbol,
+            rama: nodo.texto.clone(),
+            nombre: CampoTexto::new(&nombre, EXPORTAR_MAX_NOMBRE),
+            avisado: None,
+        });
+    }
+
+    pub fn cerrar_exportar_rama(&mut self) {
+        self.exportar_rama = None;
+    }
+
+    //
+    // Enter en "Exportar rama": comprueba el nombre y
+    // escribe "nombre.san.json" en la carpeta de san. Si el
+    // fichero ya existe, avisa; con otro Enter lo
+    // sobrescribe.
+    //
+    pub fn exportar_rama(&mut self) {
+        let Some(dialogo) = self.exportar_rama.as_mut() else {
+            return;
+        };
+
+        let nombre = dialogo.nombre.texto.trim().to_string();
+        let sobrescribir = dialogo.avisado.as_deref() == Some(nombre.as_str());
+
+        let error = if nombre.is_empty() {
+            Some("El nombre del fichero no puede estar vacío.".to_string())
+        } else if nombre.starts_with('.') {
+            Some("El nombre del fichero no puede empezar por '.'.".to_string())
+        } else {
+            database::validar_nombre_fichero(&nombre).err()
+        };
+
+        if let Some(error) = error {
+            self.mensaje = Some(format!("{} {}", config::ICONO_ELIMINAR_RAMA, error));
+            self.mensaje_solo = true;
+            return;
+        }
+
+        let ruta = config::obtener_ruta_san()
+            .join(format!("{}{}", nombre, config::RAMA_EXTENSION));
+        let fichero = database::nombre_fichero(&ruta);
+
+        if ruta.exists() && !sobrescribir {
+            dialogo.avisado = Some(nombre.clone());
+
+            self.mensaje = Some(format!(
+                "{} Ya existe '{}'. Pulsa Enter otra vez para sobrescribirlo.",
+                config::ICONO_ELIMINAR_RAMA,
+                fichero
+            ));
+            self.mensaje_solo = true;
+            return;
+        }
+
+        let id_arbol = dialogo.id_arbol;
+        let rama = dialogo.rama.clone();
+
+        match tree::exportar_rama(id_arbol, &ruta) {
+            Ok((ramas, notas)) => {
+                self.exportar_rama = None;
+                self.mensaje = Some(format!(
+                    "{} Rama '{}' exportada a '{}' ({} y {}).",
+                    config::ICONO_OK,
+                    rama,
+                    fichero,
+                    contar(ramas, "rama", "ramas"),
+                    contar(notas, "nota", "notas"),
+                ));
+            }
+            Err(e) => {
+                self.mensaje = Some(format!(
+                    "{} Error al exportar la rama: {}",
+                    config::ICONO_ERROR,
+                    e
+                ));
+            }
+        }
+
+        self.mensaje_solo = true;
+    }
+
+    // ======================================================
+    // Importar rama (Ctrl + l en Estructura): abre el
+    // selector de ficheros con los .san.json de la carpeta
+    // de san (como Importar en Ajustes). Con Enter, el
+    // elegido se importa dentro de la rama seleccionada
+    // (tree::importar_rama). En 'Eliminadas' y en lo que
+    // hay en ella no se importa.
+    // ======================================================
+
+    pub fn abrir_importar_rama(&mut self) {
+        let Some(nodo) = self.nodo_seleccionado() else {
+            return;
+        };
+
+        if nodo.es_eliminadas || nodo.en_eliminadas {
+            self.mensaje = Some(format!(
+                "{} No se puede importar en la papelera.",
+                config::ICONO_ELIMINAR_RAMA
+            ));
+            self.mensaje_solo = true;
+            return;
+        }
+
+        let id_destino = nodo.id_arbol;
+
+        let bases: Vec<BdDisponible> = database::listar_ficheros(config::RAMA_EXTENSION)
+            .into_iter()
+            .map(|ruta| BdDisponible {
+                fichero: database::nombre_fichero(&ruta),
+                descripcion: ruta
+                    .parent()
+                    .map(|carpeta| format!("\"{}\"", carpeta.display())),
+                actualizada: database::fecha_fichero(&ruta),
+                ruta,
+            })
+            .collect();
+
+        let mut estado = ListState::default();
+        estado.select((!bases.is_empty()).then_some(0));
+
+        self.selector_bd = Some(SelectorBd {
+            uso: UsoSelector::ImportarRama(id_destino),
+            bases,
+            estado,
+            filas: 1,
+        });
+    }
+
+    //
+    // Enter en el selector de ramas exportadas.
+    //
+    pub fn importar_rama(&mut self, id_destino: i64) {
+        let ruta = self.selector_bd.as_ref().and_then(|selector| {
+            let posicion = selector.estado.selected()?;
+            selector.bases.get(posicion).map(|fichero| fichero.ruta.clone())
+        });
+
+        let Some(ruta) = ruta else {
+            return;
+        };
+
+        let fichero = database::nombre_fichero(&ruta);
+
+        let destino = self
+            .nodos_arbol
+            .iter()
+            .find(|nodo| nodo.id_arbol == id_destino)
+            .map(|nodo| nodo.texto.clone())
+            .unwrap_or_default();
+
+        match tree::importar_rama(&ruta, id_destino) {
+            Ok(importada) => {
+                self.selector_bd = None;
+
+                //
+                // Se abren el destino y sus antecesores para
+                // que se vea lo importado; las ramas
+                // importadas conservan su estado.
+                //
+                let mut indice = self.nodos_arbol.iter().position(|nodo| nodo.id_arbol == id_destino);
+
+                while let Some(i) = indice {
+                    self.fijar_contraida(self.nodos_arbol[i].id_arbol, false);
+                    indice = self.padre(i);
+                }
+
+                if let Ok(contraidas) = tree::leer_contraidas() {
+                    self.contraidas = contraidas;
+                }
+
+                self.recargar_arbol(importada.id_arbol);
+
+                if self.mensaje.is_none() {
+                    let cuantas = format!(
+                        "{} y {}",
+                        contar(importada.ramas, "rama", "ramas"),
+                        contar(importada.notas, "nota", "notas"),
+                    );
+
+                    self.mensaje = Some(format!(
+                        "{} Rama '{}' importada en '{}' ({}).",
+                        config::ICONO_OK,
+                        importada.nombre,
+                        destino,
+                        cuantas
+                    ));
+                }
+            }
+
+            //
+            // No se ha importado nada: el selector sigue
+            // abierto.
+            //
+            Err(e) => {
+                self.mensaje = Some(format!(
+                    "{} No se puede importar '{}': {}",
+                    config::ICONO_ELIMINAR_RAMA,
+                    fichero,
+                    e
+                ));
+            }
+        }
+
+        self.mensaje_solo = true;
+    }
 
     pub fn abrir_editar_rama(&mut self) {
         let Some(nodo) = self.nodo_seleccionado() else {
@@ -4380,13 +4767,7 @@ impl App {
 
         match tree::cargar_texto_nota(id_nota) {
             Ok(texto) => {
-                resultados.vista = Some(NotaVista {
-                    id_nota,
-                    texto,
-                    desplazamiento: 0,
-                    filas: 1,
-                    total: 0,
-                });
+                resultados.vista = Some(NotaVista::new(id_nota, texto));
             }
 
             Err(e) => {
@@ -4673,6 +5054,30 @@ impl App {
         }
 
         self.mover_abajo();
+    }
+
+    //
+    // Barra espaciadora en el panel Notas (fuera del
+    // selector): entra en el selector sin acción, como
+    // Shift + ↑ / ↓, y marca la nota seleccionada (baja a
+    // la siguiente). Sin notas no hace nada.
+    //
+    pub fn entrar_multiseleccion(&mut self) {
+        if self.panel_activo != PanelActivo::Notas || self.notas.is_empty() {
+            return;
+        }
+
+        if self.estado_notas.selected().is_none() {
+            self.estado_notas.select(Some(0));
+        }
+
+        self.marcar_notas = Some(MarcarNotas {
+            accion: None,
+            marcadas: HashSet::new(),
+        });
+
+        self.alternar_marca_nota();
+        self.mostrar_nota_seleccionada();
     }
 
     // Esc: se quitan las marcas y vuelve la ▶.
@@ -5012,8 +5417,11 @@ impl App {
     // ======================================================
     // Enter en "Vista de la Nota": edita la nota que se ve
     // en el mismo panel que "Nueva nota", con su título y
-    // su texto. El cursor empieza al principio del texto
-    // de la nota (desde el 18.11.2026; antes en el título).
+    // su texto. El cursor empieza en el texto de la nota
+    // (desde el 18.11.2026; antes en el título), en la
+    // misma línea y columna que tenía en la vista (punto
+    // 27 a, 19.12.2026); el dibujo desplaza el texto para
+    // que se vea. La selección de la vista no pasa.
     // ======================================================
 
     pub fn abrir_editar_nota(&mut self) {
@@ -5033,13 +5441,20 @@ impl App {
         let texto = vista.texto.clone();
         let id_nota = vista.id_nota;
 
+        let mut area = AreaTexto::desde(&texto);
+
+        if vista.area.linea < area.lineas.len() {
+            area.linea = vista.area.linea;
+            area.columna = vista.area.columna;
+        }
+
         self.nueva_nota = Some(NuevaNota {
             id_arbol,
             id_nota: Some(id_nota),
             titulo_original: titulo.clone(),
             texto_original: texto.clone(),
             titulo: CampoTexto::new(&titulo, NUEVA_NOTA_MAX_TITULO.max(titulo.chars().count())),
-            texto: AreaTexto::desde(&texto),
+            texto: area,
             campo: CampoNota::Texto,
             descartar: None,
         });
@@ -5351,6 +5766,10 @@ impl App {
                 CampoBd::Nombre => Some((&mut dialogo.nombre, false)),
                 CampoBd::Descripcion => Some((&mut dialogo.descripcion, false)),
             };
+        }
+
+        if let Some(dialogo) = self.exportar_rama.as_mut() {
+            return Some((&mut dialogo.nombre, false));
         }
 
         if let Some(ajustes) = self.ajustes.as_mut() {
@@ -5827,4 +6246,11 @@ impl App {
             self.seleccionar_rama(posicion);
         }
     }
+}
+
+//
+// "1 rama", "3 ramas"...
+//
+fn contar(cuantas: usize, singular: &str, plural: &str) -> String {
+    format!("{} {}", cuantas, if cuantas == 1 { singular } else { plural })
 }

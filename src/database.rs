@@ -829,7 +829,7 @@ pub fn nombre_bd(ruta: &Path) -> String {
 //
 //   {
 //     "programa": "san",
-//     "version": "26.11",
+//     "version": "26.12",
 //     "ajustes": {
 //       "PANEL_ESTRUCTURA_COLOR_FONDO": "Black",
 //       ...
@@ -966,6 +966,15 @@ pub fn fecha_fichero(ruta: &Path) -> Option<String> {
 // Ficheros de ajustes (*.sanConfig.json) de la carpeta de
 // san, por orden alfabético.
 pub fn listar_ajustes_exportados() -> Vec<PathBuf> {
+    listar_ficheros(config::AJUSTES_EXTENSION)
+}
+
+//
+// Ficheros de la carpeta de san cuyo nombre termina en
+// `extension`, ordenados por nombre (ajustes exportados,
+// ramas exportadas...).
+//
+pub fn listar_ficheros(extension: &str) -> Vec<PathBuf> {
 
     let Ok(entradas) = fs::read_dir(config::obtener_ruta_san()) else {
         return Vec::new();
@@ -974,7 +983,7 @@ pub fn listar_ajustes_exportados() -> Vec<PathBuf> {
     let mut ficheros: Vec<PathBuf> = entradas
         .filter_map(|entrada| entrada.ok())
         .map(|entrada| entrada.path())
-        .filter(|ruta| ruta.is_file() && nombre_fichero(ruta).ends_with(config::AJUSTES_EXTENSION))
+        .filter(|ruta| ruta.is_file() && nombre_fichero(ruta).ends_with(extension))
         .collect();
 
     ficheros.sort();
@@ -1296,10 +1305,14 @@ fn corregir_descripciones(
 //
 // BD_VERSION antiguas, cambiadas al homogeneizar las
 // versiones (26.11 en todas): al abrir una base de datos
-// con alguna de ellas se pone config::VERSION_SAN (la
-// versión del programa con la que se crearon).
+// con alguna de ellas se pone VERSION_CORREGIDA (la
+// versión del programa con la que se crearon). Es fija y
+// no config::VERSION_SAN, para que al subir de versión no
+// cambie la de las bases creadas con la 26.11.
 //
 const VERSIONES_ANTIGUAS: [&str; 1] = ["2026.11"];
+
+const VERSION_CORREGIDA: &str = "26.11";
 
 fn corregir_version(
     conn: &Connection,
@@ -1312,7 +1325,7 @@ fn corregir_version(
             SET VALOR = ?1
             WHERE PARAMETRO = ?2 AND VALOR = ?3
             ",
-            (config::VERSION_SAN, PARAM_BD_VERSION, antigua),
+            (VERSION_CORREGIDA, PARAM_BD_VERSION, antigua),
         )?;
     }
 
@@ -1549,7 +1562,7 @@ pub fn marcar_actualizacion(
 }
 
 // Fecha y hora actuales (hora local), "dd.mm.yyyy hh:mm".
-fn fecha_actual(
+pub fn fecha_actual(
     conn: &Connection,
 ) -> Result<String, Box<dyn std::error::Error>> {
 

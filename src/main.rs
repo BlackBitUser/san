@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod database;
+mod teclas;
 mod tree;
 mod ui;
 
@@ -39,7 +40,9 @@ use ratatui::crossterm::event::{
 // ======================================================
 // Parámetros de la terminal. Por norma serán
 // "--clave=valor" (en minúsculas), salvo tres, que van sin
-// valor. Todos van siempre solos:
+// valor. Todos van siempre solos, menos los de exportar
+// e importar, que van siempre juntos (ver
+// exportar_desde_terminal e importar_desde_terminal):
 //
 //   san --help             muestra la ayuda y termina.
 //   san --ayuda            igual que --help.
@@ -48,13 +51,28 @@ use ratatui::crossterm::event::{
 //   san --rutadb=<ruta>    san usa como carpeta <ruta>, que
 //                          debe ser completa y existir.
 //   san --ficherodb=<ruta> san abre el fichero <ruta>, que
-//                          debe ser completa y existir, y
-//                          usa como carpeta la del fichero.
+//                          debe existir y ser completa o
+//                          "fichero.db" / "./fichero.db" (en
+//                          la carpeta en curso), y usa como
+//                          carpeta la del fichero.
 //   san --arboldb=<ruta>   dibuja en la terminal el árbol de
 //                          ramas del fichero <ruta>, todo
 //                          expandido, y termina. <ruta> puede
 //                          ser completa o solo el nombre de
 //                          un fichero de la carpeta en curso.
+//   san --ficherodb=<ruta> --ramaID=<rama>
+//                          muestra las ramas de <ruta> que
+//                          corresponden a <rama> (ver
+//                          tree::buscar_ramas) con su ID y termina
+//                          (ver mostrar_ramas_id).
+//   san --exportar=<ruta> --rama=<ID> --nombre=<fichero>
+//                          exporta la rama <ID> del fichero
+//                          <ruta> (como en --arboldb) a
+//                          <fichero>.san.json y termina.
+//   san --importar=<ruta> [--rama=<ID>] --nombre=<fichero>
+//                          importa <fichero>.san.json en la
+//                          rama <ID> (sin --rama, en 'root')
+//                          del fichero <ruta> y termina.
 //
 // Más de un parámetro muestra VARIOS_PARAMETROS y cualquier
 // otra cosa PARAMETROS_INCORRECTOS, en ambos casos con una línea en blanco (\r\n)
@@ -62,17 +80,12 @@ use ratatui::crossterm::event::{
 // pantalla.
 // ======================================================
 
-const PARAMETROS_INCORRECTOS: &str = "Error.\r\n\
-Parámetro no reconocido.\r\n\
-Use <san --help> o <san --ayuda> para ver su uso.";
+const PARAMETROS_INCORRECTOS: &str = "Error :: Use <san --help> o <san --ayuda> para ver su uso.";
 
 //
-// Mensaje para cuando llega más de un parámetro (una fila
-// por línea).
+// Más de un parámetro: el mismo mensaje (19.12.2026).
 //
-const VARIOS_PARAMETROS: &str = "Error.\r\n\
-Puedes usar san solo o con un único parámetro.\r\n\
-Use <san --help> o <san --ayuda> para ver su uso.";
+const VARIOS_PARAMETROS: &str = PARAMETROS_INCORRECTOS;
 
 //
 // Parte que se quiere de un parámetro "--clave=valor".
@@ -138,17 +151,14 @@ fn fijar_rutadb(valor: &str) {
 
 //
 // Comprueba la ruta de "--ficherodb": debe ser completa
-// (absoluta) y un fichero que exista (con cualquier
+// (absoluta) o "./fichero.db" (ver ruta_ficherodb) y un
+// fichero que exista (con cualquier
 // extensión). Si no, termina con error. La carpeta del
 // fichero pasa a ser la de san y el fichero se abre al
 // arrancar.
 //
 fn fijar_ficherodb(valor: &str) {
-    let ruta = std::path::PathBuf::from(valor);
-
-    if !ruta.is_absolute() {
-        salir_con_error(&format!("La ruta '{}' no es una ruta completa.", valor));
-    }
+    let ruta = ruta_ficherodb(valor);
 
     if !ruta.is_file() {
         salir_con_error(&format!("El fichero '{}' no existe.", valor));
@@ -162,6 +172,49 @@ fn fijar_ficherodb(valor: &str) {
 }
 
 //
+// Ruta de la base de datos en "--ficherodb", "--arboldb"
+// y "--exportar": completa, o "fichero.db" o
+// "./fichero.db" (".\" también en Windows) para un
+// fichero de la carpeta en curso. Cualquier otra cosa
+// (carpetas sin ruta completa) termina con error.
+//
+fn ruta_ficherodb(valor: &str) -> std::path::PathBuf {
+    let ruta = std::path::PathBuf::from(valor);
+
+    if ruta.is_absolute() {
+        return ruta;
+    }
+
+    let nombre = valor
+        .strip_prefix("./")
+        .or_else(|| valor.strip_prefix(&format!(".{}", std::path::MAIN_SEPARATOR)))
+        .unwrap_or(valor);
+
+    //
+    // Solo el nombre del fichero (sin carpetas), con o sin
+    // "./" delante.
+    //
+    let solo_nombre = {
+        let mut partes = std::path::Path::new(nombre).components();
+        matches!(
+            (partes.next(), partes.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        )
+    };
+
+    if !solo_nombre {
+        salir_con_error(&format!("La ruta '{}' no es una ruta completa.", valor));
+    }
+
+    match std::env::current_dir() {
+        Ok(carpeta) => carpeta.join(nombre),
+        Err(error) => {
+            salir_con_error(&format!("No se pudo obtener la carpeta en curso: {}", error));
+        }
+    }
+}
+
+//
 // "--arboldb": la ruta puede ser completa o solo el nombre
 // de un fichero (sin carpetas), que se busca en la carpeta
 // en curso. Comprueba que el fichero exista y sea de SAN; dibuja el árbol con todas las
@@ -169,43 +222,7 @@ fn fijar_ficherodb(valor: &str) {
 // una línea en blanco antes y después, como la ayuda.
 //
 fn dibujar_arboldb(valor: &str) -> ! {
-    let mut ruta = std::path::PathBuf::from(valor);
-
-    if !ruta.is_absolute() {
-        //
-        // Solo el nombre del fichero: un único componente
-        // normal (ni carpetas, ni "." o "..").
-        //
-        let solo_nombre = {
-            let mut partes = ruta.components();
-            matches!(
-                (partes.next(), partes.next()),
-                (Some(std::path::Component::Normal(_)), None)
-            )
-        };
-
-        if !solo_nombre {
-            salir_con_error(&format!("La ruta '{}' no es una ruta completa.", valor));
-        }
-
-        match std::env::current_dir() {
-            Ok(carpeta) => ruta = carpeta.join(&ruta),
-            Err(error) => {
-                salir_con_error(&format!("No se pudo obtener la carpeta en curso: {}", error));
-            }
-        }
-    }
-
-    if !ruta.is_file() {
-        salir_con_error(&format!("El fichero '{}' no existe.", valor));
-    }
-
-    if let Err(motivo) = database::validar_bd(&ruta) {
-        salir_con_error(&format!(
-            "El fichero '{}' no es una base de datos de SAN ({}).",
-            valor, motivo
-        ));
-    }
+    let ruta = ruta_bd_terminal(valor);
 
     match tree::lineas_arbol(&ruta) {
         Ok(lineas) => {
@@ -226,8 +243,371 @@ fn dibujar_arboldb(valor: &str) -> ! {
     }
 }
 
+//
+// Ruta de la base de datos de "--arboldb", "--exportar",
+// "--importar" y "--ramaID" (ver ruta_ficherodb). Comprueba que el
+// fichero exista y sea de SAN; si no, termina con error.
+//
+fn ruta_bd_terminal(valor: &str) -> std::path::PathBuf {
+    let ruta = ruta_ficherodb(valor);
+
+    if !ruta.is_file() {
+        salir_con_error(&format!("El fichero '{}' no existe.", valor));
+    }
+
+    if let Err(motivo) = database::validar_bd(&ruta) {
+        salir_con_error(&format!(
+            "El fichero '{}' no es una base de datos de SAN ({}).",
+            valor, motivo
+        ));
+    }
+
+    ruta
+}
+
+//
+// Parámetros para exportar desde la terminal (van los tres
+// juntos y en cualquier orden).
+//
+const PARAMETROS_EXPORTAR: [&str; 3] = ["exportar", "rama", "nombre"];
+
+const FALTAN_PARAMETROS_EXPORTAR: &str = PARAMETROS_INCORRECTOS;
+
+//
+// true si alguno de los parámetros es de exportar.
+//
+fn es_exportar(parametros: &[std::ffi::OsString]) -> bool {
+    parametros.iter().any(|parametro| {
+        parte_parametro(parametro.to_str().unwrap_or(""), ParteParametro::Clave)
+            .is_some_and(|clave| PARAMETROS_EXPORTAR.contains(&clave.as_str()))
+    })
+}
+
+//
+// san --exportar=<.db> --rama=<ID> --nombre=<fichero>
+//
+//   - Tienen que estar los tres, una sola vez cada uno y
+//     sin ningún otro; si no, FALTAN_PARAMETROS_EXPORTAR.
+//   - --exportar: la base de datos, como en --arboldb.
+//   - --rama: el ID de la rama (se obtiene con --ramaID),
+//     así no hay equívocos con nombres repetidos. Si no es
+//     un número, avisa; si no existe o está en la
+//     papelera, avisa de que no existe. 0 es 'root'.
+//   - --nombre: con ruta, ahí; solo el nombre, en la
+//     carpeta en curso. Si no termina en ".san.json" se
+//     añade. Si el fichero existe, se sobrescribe.
+//
+// ✅ y código 0 si se exporta; 🚨 y código 1 si no.
+//
+fn exportar_desde_terminal(parametros: &[std::ffi::OsString]) -> ! {
+    let mut valores: [Option<String>; 3] = [None, None, None];
+
+    for parametro in parametros {
+        let texto = parametro.to_str().unwrap_or("");
+        let clave = parte_parametro(texto, ParteParametro::Clave);
+        let valor = parte_parametro(texto, ParteParametro::Valor);
+
+        let posicion = clave
+            .as_deref()
+            .and_then(|clave| PARAMETROS_EXPORTAR.iter().position(|p| *p == clave));
+
+        match (posicion, valor) {
+            (Some(i), Some(valor)) if valores[i].is_none() => valores[i] = Some(valor),
+            _ => salir_con_error(FALTAN_PARAMETROS_EXPORTAR),
+        }
+    }
+
+    let [Some(bd), Some(rama), Some(nombre)] = valores else {
+        salir_con_error(FALTAN_PARAMETROS_EXPORTAR);
+    };
+
+    let ruta_bd = ruta_bd_terminal(&bd);
+
+    if let Err(motivo) = database::activar_bd(&ruta_bd) {
+        salir_con_error(&format!("{} No se pudo abrir '{}': {}", config::ICONO_ELIMINAR_RAMA, bd, motivo));
+    }
+
+    let Ok(id_arbol) = rama.trim().parse::<i64>() else {
+        salir_con_error(&format!(
+            "{} '--rama' debe ser el ID de la rama (un número). Puedes obtenerlo con --ramaID.",
+            config::ICONO_ELIMINAR_RAMA
+        ));
+    };
+
+    let elegida = match database::abrir_conexion()
+        .and_then(|conn| tree::rama_por_id(&conn, id_arbol))
+    {
+        Ok(Some(elegida)) => elegida,
+        Ok(None) => salir_con_error(&format!(
+            "{} No existe la rama con ID {}.",
+            config::ICONO_ELIMINAR_RAMA,
+            id_arbol
+        )),
+        Err(error) => {
+            salir_con_error(&format!("{} No se pudo leer el árbol de '{}': {}", config::ICONO_ELIMINAR_RAMA, bd, error));
+        }
+    };
+
+    //
+    // El fichero de destino, con la extensión.
+    //
+    let mut fichero = nombre.clone();
+
+    if !fichero.to_lowercase().ends_with(&config::RAMA_EXTENSION.to_lowercase()) {
+        fichero.push_str(config::RAMA_EXTENSION);
+    }
+
+    let mut destino = std::path::PathBuf::from(&fichero);
+
+    if !destino.is_absolute() {
+        match std::env::current_dir() {
+            Ok(carpeta) => destino = carpeta.join(&destino),
+            Err(error) => {
+                salir_con_error(&format!("No se pudo obtener la carpeta en curso: {}", error));
+            }
+        }
+    }
+
+    match tree::exportar_rama(elegida.id_arbol, &destino) {
+        Ok((ramas, notas)) => {
+            print!(
+                "\r\n{} Rama '{}' exportada a '{}' ({} {} y {} {}).\r\n\r\n",
+                config::ICONO_OK,
+                elegida.ruta,
+                destino.display(),
+                ramas,
+                if ramas == 1 { "rama" } else { "ramas" },
+                notas,
+                if notas == 1 { "nota" } else { "notas" },
+            );
+            std::process::exit(0);
+        }
+        Err(error) => {
+            salir_con_error(&format!(
+                "{} Error al exportar la rama '{}': {}",
+                config::ICONO_ELIMINAR_RAMA,
+                elegida.ruta,
+                error
+            ));
+        }
+    }
+}
+
+//
+// Parámetros para importar desde la terminal (en
+// cualquier orden; --rama puede faltar).
+//
+const PARAMETROS_IMPORTAR: [&str; 3] = ["importar", "rama", "nombre"];
+
+const FALTAN_PARAMETROS_IMPORTAR: &str = PARAMETROS_INCORRECTOS;
+
+//
+// true si alguno de los parámetros es "--importar".
+//
+fn es_importar(parametros: &[std::ffi::OsString]) -> bool {
+    parametros.iter().any(|parametro| {
+        parte_parametro(parametro.to_str().unwrap_or(""), ParteParametro::Clave)
+            .is_some_and(|clave| clave == "importar")
+    })
+}
+
+//
+// san --importar=<.db> [--rama=<ID>] --nombre=<fichero>
+//
+//   - --importar y --nombre tienen que estar, una sola vez
+//     cada uno y sin ningún otro parámetro (salvo --rama);
+//     si no, FALTAN_PARAMETROS_IMPORTAR.
+//   - --importar: la base de datos, como en --arboldb.
+//   - --rama: el ID de la rama de destino (se obtiene con
+//     --ramaID). Sin --rama, 'root' (ID 0). Si no es un
+//     número, avisa; si no existe, avisa. En la papelera
+//     no se importa (lo comprueba tree::importar_rama).
+//   - --nombre: el fichero exportado; con ruta, ahí; solo
+//     el nombre, en la carpeta en curso. Si no termina en
+//     ".san.json" se añade. Tiene que existir.
+//
+// Importa como Ctrl + l (tree::importar_rama): o todo o
+// nada. ✅ y código 0 si se importa; 🚨 y código 1 si no.
+//
+fn importar_desde_terminal(parametros: &[std::ffi::OsString]) -> ! {
+    let mut valores: [Option<String>; 3] = [None, None, None];
+
+    for parametro in parametros {
+        let texto = parametro.to_str().unwrap_or("");
+        let clave = parte_parametro(texto, ParteParametro::Clave);
+        let valor = parte_parametro(texto, ParteParametro::Valor);
+
+        let posicion = clave
+            .as_deref()
+            .and_then(|clave| PARAMETROS_IMPORTAR.iter().position(|p| *p == clave));
+
+        match (posicion, valor) {
+            (Some(i), Some(valor)) if valores[i].is_none() => valores[i] = Some(valor),
+            _ => salir_con_error(FALTAN_PARAMETROS_IMPORTAR),
+        }
+    }
+
+    let [Some(bd), rama, Some(nombre)] = valores else {
+        salir_con_error(FALTAN_PARAMETROS_IMPORTAR);
+    };
+
+    let ruta_bd = ruta_bd_terminal(&bd);
+
+    if let Err(motivo) = database::activar_bd(&ruta_bd) {
+        salir_con_error(&format!("{} No se pudo abrir '{}': {}", config::ICONO_ELIMINAR_RAMA, bd, motivo));
+    }
+
+    let id_destino = match rama {
+        None => tree::ID_ARBOL_ROOT,
+        Some(rama) => {
+            let Ok(id) = rama.trim().parse::<i64>() else {
+                salir_con_error(&format!(
+                    "{} '--rama' debe ser el ID de la rama (un número). Puedes obtenerlo con --ramaID.",
+                    config::ICONO_ELIMINAR_RAMA
+                ));
+            };
+            id
+        }
+    };
+
+    let destino = match database::abrir_conexion()
+        .and_then(|conn| tree::rama_por_id(&conn, id_destino))
+    {
+        Ok(Some(destino)) => destino,
+        Ok(None) => salir_con_error(&format!(
+            "{} No existe la rama con ID {}.",
+            config::ICONO_ELIMINAR_RAMA,
+            id_destino
+        )),
+        Err(error) => {
+            salir_con_error(&format!("{} No se pudo leer el árbol de '{}': {}", config::ICONO_ELIMINAR_RAMA, bd, error));
+        }
+    };
+
+    //
+    // El fichero a importar, con la extensión.
+    //
+    let mut fichero = nombre.clone();
+
+    if !fichero.to_lowercase().ends_with(&config::RAMA_EXTENSION.to_lowercase()) {
+        fichero.push_str(config::RAMA_EXTENSION);
+    }
+
+    let mut origen = std::path::PathBuf::from(&fichero);
+
+    if !origen.is_absolute() {
+        match std::env::current_dir() {
+            Ok(carpeta) => origen = carpeta.join(&origen),
+            Err(error) => {
+                salir_con_error(&format!("No se pudo obtener la carpeta en curso: {}", error));
+            }
+        }
+    }
+
+    if !origen.is_file() {
+        salir_con_error(&format!(
+            "{} El fichero '{}' no existe.",
+            config::ICONO_ELIMINAR_RAMA,
+            origen.display()
+        ));
+    }
+
+    match tree::importar_rama(&origen, id_destino) {
+        Ok(importada) => {
+            print!(
+                "\r\n{} Rama '{}' importada en '{}' ({} {} y {} {}).\r\n\r\n",
+                config::ICONO_OK,
+                importada.nombre,
+                destino.ruta,
+                importada.ramas,
+                if importada.ramas == 1 { "rama" } else { "ramas" },
+                importada.notas,
+                if importada.notas == 1 { "nota" } else { "notas" },
+            );
+            std::process::exit(0);
+        }
+        Err(error) => {
+            salir_con_error(&format!(
+                "{} No se puede importar '{}': {}",
+                config::ICONO_ELIMINAR_RAMA,
+                origen.display(),
+                error
+            ));
+        }
+    }
+}
+
+//
+// san --ficherodb=<ruta> --ramaID=<rama> (en cualquier
+// orden): <ruta> como en --ficherodb (completa o
+// "./fichero.db") y además de SAN. Busca las ramas por su
+// nombre (tree::buscar_ramas). Si hay una sola, escribe
+// solo su ID (p. ej. "12"); si hay varias, las muestra con
+// sus padres por delante y su ID:
+//
+//   Hay 2 ramas con el nombre 'comandos'...
+//      Linux/Comandos. [ID:12]
+//      Windows/comandos [ID:15]
+//
+// Sin ninguna, 🚨 y código 1. Solo lee la base de datos.
+//
+fn mostrar_ramas_id(ficherodb: &str, rama: &str) -> ! {
+    let ruta = ruta_bd_terminal(ficherodb);
+
+    let encontradas = match tree::abrir_solo_lectura(&ruta)
+        .and_then(|conn| tree::buscar_ramas(&conn, rama))
+    {
+        Ok(encontradas) => encontradas,
+        Err(error) => {
+            salir_con_error(&format!(
+                "{} No se pudo leer el árbol de '{}': {}",
+                config::ICONO_ELIMINAR_RAMA,
+                ficherodb,
+                error
+            ));
+        }
+    };
+
+    if encontradas.is_empty() {
+        salir_con_error(&format!("{} No existe la rama '{}'.", config::ICONO_ELIMINAR_RAMA, rama));
+    }
+
+    //
+    // Una sola: solo su ID, sin más (para usarlo en un
+    // script).
+    //
+    if let [unica] = encontradas.as_slice() {
+        println!("{}", unica.id_arbol);
+        std::process::exit(0);
+    }
+
+    let mut texto = format!(
+        "\r\nHay {} {} con el nombre '{}'...\r\n",
+        encontradas.len(),
+        if encontradas.len() == 1 { "rama" } else { "ramas" },
+        rama
+    );
+
+    for encontrada in &encontradas {
+        texto.push_str(&format!("   {} [ID:{}]\r\n", encontrada.ruta, encontrada.id_arbol));
+    }
+
+    texto.push_str("\r\n");
+
+    print!("{}", texto);
+    std::process::exit(0);
+}
+
 fn leer_parametros() {
     let parametros: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+
+    if es_importar(&parametros) {
+        importar_desde_terminal(&parametros);
+    }
+
+    if es_exportar(&parametros) {
+        exportar_desde_terminal(&parametros);
+    }
 
     match parametros.as_slice() {
         [] => {}
@@ -254,6 +634,29 @@ fn leer_parametros() {
                 (Some("ficherodb"), Some(valor)) => fijar_ficherodb(&valor),
                 (Some("arboldb"), Some(valor)) => dibujar_arboldb(&valor),
                 _ => salir_con_error(PARAMETROS_INCORRECTOS),
+            }
+        }
+
+        //
+        // --ficherodb con --ramaID (en cualquier orden).
+        //
+        [primero, segundo] => {
+            let par = |texto: &std::ffi::OsString| {
+                let texto = texto.to_str().unwrap_or("");
+                (
+                    parte_parametro(texto, ParteParametro::Clave),
+                    parte_parametro(texto, ParteParametro::Valor),
+                )
+            };
+
+            match (par(primero), par(segundo)) {
+                ((Some(a), Some(fichero)), (Some(b), Some(rama)))
+                | ((Some(b), Some(rama)), (Some(a), Some(fichero)))
+                    if a == "ficherodb" && b == "ramaID" =>
+                {
+                    mostrar_ramas_id(&fichero, &rama)
+                }
+                _ => salir_con_error(VARIOS_PARAMETROS),
             }
         }
 
@@ -285,18 +688,39 @@ fn mostrar_ayuda() {
     ];
 
     let uso = [
-        "Uso:".to_string(),
+        "Opciones...".to_string(),
         "  san --help       Display this help.".to_string(),
+        String::new(),
         "  san --ayuda      Muestra esta ayuda.".to_string(),
+        String::new(),
         format!("  san              Inicia 'san' en su ruta por defecto. '{}'", RUTA_AYUDA),
+        String::new(),
         "  san .            Inicia 'san' en la ruta en curso.".to_string(),
+        String::new(),
         "  san --rutadb     Inicia 'san' en la ruta indicada.".to_string(),
         "                   san --rutadb=/ruta_completa/carpeta_elegida/".to_string(),
+        String::new(),
         "  san --ficherodb  Inicia 'san' abriendo el fichero indicado de la ruta indicada.".to_string(),
+        "                   san --ficherodb=./fichero_elegido.db o san --ficherodb=fichero_elegido.db".to_string(),
         "                   san --ficherodb=/ruta_completa/carpeta_elegida/fichero_elegido.db".to_string(),
+        String::new(),
         "  san --arboldb    Dibuja en la terminal la estructura de las ramas.".to_string(),
+        "                   san --arboldb=./fichero_elegido.db o san --arboldb=fichero_elegido.db".to_string(),
         "                   san --arboldb=/ruta_completa/carpeta_elegida/fichero_elegido.db".to_string(),
-        "                   san --arboldb=fichero_elegido.db".to_string(),
+        String::new(),
+        "  san --ramaID     Devuelve el ID de la rama a buscar, pero si hay más de una, las muestra.".to_string(),
+        "                   san --ficherodb=./fichero_elegido.db --ramaID=nombre_de_la_rama".to_string(),
+        "                   san --ficherodb=/ruta_completa/carpeta_elegida/fichero_elegido.db --ramaID=nombre_de_la_rama".to_string(),
+        String::new(),
+        "  san --exportar   Exporta una rama (con todo lo que cuelga de ella) a un fichero '.san.json'.".to_string(),
+        "                   La opción de exportar requiere además '--rama' y '--nombre'.".to_string(),
+        "                   san --exportar=fichero_elegido.db --rama=ID_de_la_rama --nombre=fichero_exportado".to_string(),
+        "                   san --exportar=/ruta_completa/carpeta_elegida/fichero_elegido.db --rama=ID_de_la_rama --nombre=fichero_exportado".to_string(),
+        String::new(),
+        "  san --importar   Importa un fichero '.san.json' a la rama especificada.".to_string(),
+        "                   Si no se especifica el parámetro '--rama', se importa en 'root'.".to_string(),
+        "                   san --importar=fichero_elegido.db --rama=ID_de_la_rama --nombre=fichero_a_importar".to_string(),
+        "                   san --importar=/ruta_completa/carpeta_elegida/fichero_elegido.db --rama=ID_de_la_rama --nombre=fichero_a_importar".to_string(),
     ];
 
     let mut texto = String::from("\r\n");
@@ -583,7 +1007,7 @@ fn ejecutar(
                 match key.code {
                     KeyCode::Esc => app.cerrar_resultados(),
                     KeyCode::Enter => app.ir_a_resultado(),
-                    KeyCode::F(8) => app.abrir_buscar(),
+                    _ if teclas::BUSCAR.pulsada(&key) => app.abrir_buscar(),
 
                     KeyCode::Tab | KeyCode::BackTab => app.cambiar_panel_resultados(),
 
@@ -668,7 +1092,7 @@ fn ejecutar(
                 let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
                 match key.code {
-                    KeyCode::Char('g') if control => {
+                    _ if teclas::GUARDAR_NOTA.pulsada(&key) => {
                         app.guardar_nueva_nota();
                         continue;
                     }
@@ -840,6 +1264,7 @@ fn ejecutar(
                     KeyCode::Enter => match selector.uso {
                         UsoSelector::AbrirBd => app.abrir_bd_seleccionada(),
                         UsoSelector::ImportarAjustes => app.importar_ajustes(),
+                        UsoSelector::ImportarRama(id_destino) => app.importar_rama(id_destino),
                     },
 
                     KeyCode::Up => selector.mover(-1),
@@ -939,7 +1364,7 @@ fn ejecutar(
                     KeyCode::Char('v') if control => app.pegar_campo(),
                     KeyCode::Char('z') if control => app.deshacer(),
 
-                    KeyCode::Char('a') if control => app.guardar_ajustes(),
+                    _ if teclas::APLICAR_AJUSTES.pulsada(&key) => app.guardar_ajustes(),
 
                     KeyCode::Esc => app.cerrar_ajustes(),
                     //
@@ -996,6 +1421,54 @@ fn ejecutar(
                     KeyCode::Insert => app.sobrescribir = !app.sobrescribir,
 
                     KeyCode::Char(c) if !control => ajustes.escribir(c, app.sobrescribir),
+
+                    _ => {}
+                }
+
+                continue;
+            }
+
+            //
+            // Panel "Exportar rama" (Ctrl + e en
+            // Estructura): el nombre del fichero; Enter
+            // exporta y Esc vuelve.
+            //
+            if let Some(dialogo) = app.exportar_rama.as_mut() {
+
+                let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+                match key.code {
+                    KeyCode::Char('c') if control => app.copiar_campo(false),
+                    KeyCode::Char('x') if control => app.copiar_campo(true),
+                    KeyCode::Char('v') if control => app.pegar_campo(),
+                    KeyCode::Char('z') if control => app.deshacer(),
+
+                    KeyCode::Esc => app.cerrar_exportar_rama(),
+                    KeyCode::Enter => app.exportar_rama(),
+
+                    KeyCode::Left => dialogo.editar(|c| {
+                        c.preparar_movimiento(shift);
+                        c.izquierda();
+                    }),
+                    KeyCode::Right => dialogo.editar(|c| {
+                        c.preparar_movimiento(shift);
+                        c.derecha();
+                    }),
+                    KeyCode::Home => dialogo.editar(|c| {
+                        c.preparar_movimiento(shift);
+                        c.inicio();
+                    }),
+                    KeyCode::End => dialogo.editar(|c| {
+                        c.preparar_movimiento(shift);
+                        c.fin();
+                    }),
+
+                    KeyCode::Backspace => dialogo.editar(|c| c.borrar_atras()),
+                    KeyCode::Delete => dialogo.editar(|c| c.suprimir()),
+
+                    KeyCode::Insert => app.sobrescribir = !app.sobrescribir,
+
+                    KeyCode::Char(c) if !control => dialogo.escribir(c, app.sobrescribir),
 
                     _ => {}
                 }
@@ -1167,10 +1640,10 @@ fn ejecutar(
                     KeyCode::End if shift => app.marcar_hasta_fin(),
                     KeyCode::Up if shift => app.marcar_arriba(),
                     KeyCode::Down if shift => app.marcar_abajo(),
-                    KeyCode::Char('T') if !control && sin_accion(app) => {
+                    _ if teclas::TRASLADAR_VARIAS.pulsada(&key) && sin_accion(app) => {
                         app.accion_marcadas(AccionMarcar::Trasladar)
                     }
-                    KeyCode::Char('D') if !control && sin_accion(app) => {
+                    _ if teclas::DUPLICAR_VARIAS.pulsada(&key) && sin_accion(app) => {
                         app.accion_marcadas(AccionMarcar::Duplicar)
                     }
                     KeyCode::Delete if shift && sin_accion(app) => {
@@ -1194,22 +1667,38 @@ fn ejecutar(
 
             match key.code {
 
-                KeyCode::Char('q') if control => break,
+                _ if teclas::SALIR.pulsada(&key) => break,
 
-                KeyCode::Char('a') if control => {
+                _ if teclas::AYUDA.pulsada(&key) => {
                     app.ayuda_visible = true;
                 }
 
-                KeyCode::Char('n') if control => app.abrir_nueva_bd(),
+                _ if teclas::NUEVA_BD.pulsada(&key) => app.abrir_nueva_bd(),
 
-                KeyCode::Char('o') if control => app.abrir_otra_bd(),
+                _ if teclas::OTRA_BD.pulsada(&key) => app.abrir_otra_bd(),
 
-                KeyCode::Char('p') if control => app.abrir_preferencias(),
+                _ if teclas::AJUSTES.pulsada(&key) => app.abrir_preferencias(),
 
                 //
-                // F8: buscar notas por su título.
+                // Ctrl + e (teclas::EXPORTAR_RAMA) en Estructura: exportar la rama
+                // seleccionada a un fichero .san.json.
                 //
-                KeyCode::F(8) => app.abrir_buscar(),
+                _ if teclas::EXPORTAR_RAMA.pulsada(&key) && app.panel_activo == PanelActivo::Estructura => {
+                    app.abrir_exportar_rama();
+                }
+
+                //
+                // Ctrl + l (teclas::IMPORTAR_RAMA) en Estructura: importar un fichero
+                // .san.json dentro de la rama seleccionada.
+                //
+                _ if teclas::IMPORTAR_RAMA.pulsada(&key) && app.panel_activo == PanelActivo::Estructura => {
+                    app.abrir_importar_rama();
+                }
+
+                //
+                // F8 (teclas::BUSCAR): buscar notas por su título.
+                //
+                _ if teclas::BUSCAR.pulsada(&key) => app.abrir_buscar(),
 
                 KeyCode::Tab => {
 
@@ -1223,6 +1712,73 @@ fn ejecutar(
                 }
 
                 KeyCode::BackTab => {
+                    app.panel_anterior();
+                }
+
+                //
+                // → en Estructura: lo mismo que el Tabulador,
+                // pasa al panel Notas (por comodidad del
+                // usuario, que la pulsa a veces para eso).
+                //
+                KeyCode::Right if app.panel_activo == PanelActivo::Estructura => {
+                    app.siguiente_panel();
+                }
+
+                //
+                // Vista de la Nota en solo lectura: las
+                // teclas de movimiento mueven el cursor (con
+                // Shift, seleccionan) y Ctrl + c copia la
+                // selección. Lo demás que escribiría se
+                // ignora (no hay arms para ello aquí).
+                //
+                KeyCode::Char('c') if control && app.panel_activo == PanelActivo::VistaNota => {
+                    app.copiar_vista();
+                }
+
+                KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                    if app.panel_activo == PanelActivo::VistaNota =>
+                {
+                    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+                    //
+                    // ↑ al comienzo de la nota sube al panel
+                    // Notas.
+                    //
+                    if key.code == KeyCode::Up && !shift && app.subir_desde_vista() {
+                        continue;
+                    }
+
+                    app.mover_vista(shift, |area| {
+                        let pagina = area.alto.max(1) as isize;
+
+                        match key.code {
+                            KeyCode::Up => area.mover_filas(-1),
+                            KeyCode::Down => area.mover_filas(1),
+                            KeyCode::Left => area.izquierda(),
+                            KeyCode::Right => area.derecha(),
+                            KeyCode::Home if control => area.inicio_texto(),
+                            KeyCode::End if control => area.fin_texto(),
+                            KeyCode::Home => area.inicio(),
+                            KeyCode::End => area.fin(),
+                            KeyCode::PageUp => area.mover_filas(-pagina),
+                            KeyCode::PageDown => area.mover_filas(pagina),
+                            _ => {}
+                        }
+                    });
+                }
+
+                //
+                // ← en Notas: lo mismo que Shift + Tabulador,
+                // vuelve al panel Estructura.
+                //
+                KeyCode::Left if app.panel_activo == PanelActivo::Notas => {
                     app.panel_anterior();
                 }
 
@@ -1270,6 +1826,14 @@ fn ejecutar(
 
                 KeyCode::Char('+') => app.expandir_rama(),
                 KeyCode::Char('-') => app.contraer_rama(),
+                //
+                // En Notas, la barra espaciadora entra en
+                // la multiselección (selector sin acción).
+                //
+                KeyCode::Char(' ') if app.panel_activo == PanelActivo::Notas => {
+                    app.entrar_multiseleccion();
+                }
+
                 KeyCode::Char(' ') => app.alternar_rama(),
 
                 //
@@ -1288,7 +1852,7 @@ fn ejecutar(
                 // En Estructura edita la rama; en Notas, el
                 // título de la nota.
                 //
-                KeyCode::Char('r') if control => {
+                _ if teclas::EDITAR.pulsada(&key) => {
                     if app.panel_activo == PanelActivo::Notas {
                         app.abrir_editar_titulo();
                     } else {
@@ -1297,49 +1861,43 @@ fn ejecutar(
                 }
 
                 //
-                // En Estructura traslada la rama; en Notas
-                // y en "Vista de la Nota" mueve la nota.
+                // En Estructura traslada la rama y en Notas
+                // mueve la nota. En "Vista de la Nota" no hace
+                // nada (desde el 18.12.2026).
                 //
-                KeyCode::Char('t') if control => {
-                    if app.panel_activo != PanelActivo::Estructura {
-                        app.abrir_mover_nota();
-                    } else {
-                        app.abrir_trasladar_rama();
-                    }
-                }
+                _ if teclas::TRASLADAR.pulsada(&key) => match app.panel_activo {
+                    PanelActivo::Notas => app.abrir_mover_nota(),
+                    PanelActivo::Estructura => app.abrir_trasladar_rama(),
+                    PanelActivo::VistaNota => {}
+                },
 
                 //
-                // En Estructura duplica la rama; en Notas y
-                // en "Vista de la Nota", la nota.
+                // En Estructura duplica la rama y en Notas la
+                // nota. En "Vista de la Nota" no hace nada
+                // (desde el 18.12.2026).
                 //
-                KeyCode::Char('d') if control => {
-                    if app.panel_activo != PanelActivo::Estructura {
-                        app.duplicar_nota();
-                    } else {
-                        app.abrir_duplicar_rama();
-                    }
-                }
+                _ if teclas::DUPLICAR.pulsada(&key) => match app.panel_activo {
+                    PanelActivo::Notas => app.duplicar_nota(),
+                    PanelActivo::Estructura => app.abrir_duplicar_rama(),
+                    PanelActivo::VistaNota => {}
+                },
 
                 //
-                // En Estructura elimina la rama; en Notas y
-                // en "Vista de la Nota", la nota.
+                // Shift + t (teclas::TRASLADAR_VARIAS) en Notas:
+                // marcar varias notas para trasladarlas.
                 //
-                //
-                // Shift + t en Notas: marcar varias notas
-                // para trasladarlas.
-                //
-                KeyCode::Char('T')
-                    if !control && app.panel_activo == PanelActivo::Notas =>
+                _ if teclas::TRASLADAR_VARIAS.pulsada(&key)
+                    && app.panel_activo == PanelActivo::Notas =>
                 {
                     app.abrir_marcar_notas(AccionMarcar::Trasladar);
                 }
 
                 //
-                // Shift + d en Notas: marcar varias notas
-                // para duplicarlas.
+                // Shift + d (teclas::DUPLICAR_VARIAS) en Notas:
+                // marcar varias notas para duplicarlas.
                 //
-                KeyCode::Char('D')
-                    if !control && app.panel_activo == PanelActivo::Notas =>
+                _ if teclas::DUPLICAR_VARIAS.pulsada(&key)
+                    && app.panel_activo == PanelActivo::Notas =>
                 {
                     app.abrir_marcar_notas(AccionMarcar::Duplicar);
                 }
@@ -1355,13 +1913,16 @@ fn ejecutar(
                     app.abrir_marcar_notas(AccionMarcar::Borrar);
                 }
 
-                KeyCode::Delete => {
-                    if app.panel_activo != PanelActivo::Estructura {
-                        app.abrir_eliminar_nota();
-                    } else {
-                        app.abrir_eliminar_rama();
-                    }
-                }
+                //
+                // En "Vista de la Nota" Del no hace nada
+                // (desde el 18.12.2026): la nota se borra
+                // desde el panel Notas.
+                //
+                KeyCode::Delete => match app.panel_activo {
+                    PanelActivo::Notas => app.abrir_eliminar_nota(),
+                    PanelActivo::Estructura => app.abrir_eliminar_rama(),
+                    PanelActivo::VistaNota => {}
+                },
 
                 _ => {}
             }

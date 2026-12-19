@@ -53,6 +53,26 @@ crea si no existe:
 
 ![La nota de Leeme.db con los parámetros que acepta san](capturas/parametros.png)
 
+## Novedades de la v26.12
+
+- **Exportar e importar ramas:** en el panel de la estructura, `Ctrl + e`
+  exporta la rama seleccionada (con sus ramas y notas) a un fichero
+  `.san.json`, y `Ctrl + l` lo importa dentro de otra rama, en el mismo
+  almacén o en otro.
+- **Desde la terminal:**
+  - `san --ficherodb=notas.db --ramaID=nombre_de_la_rama` devuelve el ID de
+    una rama.
+  - `san --exportar=notas.db --rama=ID --nombre=fichero` exporta una rama.
+  - `san --importar=notas.db --rama=ID --nombre=fichero` la importa (sin
+    `--rama`, en `root`).
+  - El fichero `.db` se puede indicar con su ruta completa o solo con su
+    nombre si está en la carpeta en curso.
+- **Vista de la nota en solo lectura:** con cursor, selección y `Ctrl + c`
+  (sin selección copia la nota entera). `Enter` abre el editor con el cursor
+  en el mismo sitio.
+- **Atajos de teclado en un único fichero:** si quieres cambiarlos, edita
+  [`src/teclas.rs`](src/teclas.rs) y vuelve a compilar.
+
 ## Capturas
 
 **Ajustes: colores de los paneles**
@@ -71,7 +91,8 @@ con más detalle. Cópialo a tu carpeta de `san` y ábrelo con `Ctrl + o`.
 ## Aviso
 
 Si algo no va bien, prueba antes en otra terminal: no todas admiten las
-combinaciones de teclas empleadas.
+combinaciones de teclas empleadas. Puedes cambiarlas en
+[`src/teclas.rs`](src/teclas.rs).
 
 El código está escrito al 100 % con IA.
 

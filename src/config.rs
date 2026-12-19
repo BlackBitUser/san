@@ -4,11 +4,11 @@
 
 // Versión del programa (la pone el usuario; se ve en la
 // pantalla de ayuda). La misma que la de Cargo.toml
-// (26.11.0, Cargo pide tres números). Al crear una base
+// (26.12.0, Cargo pide tres números). Al crear una base
 // de datos se guarda en su BD_VERSION (la versión con la
 // que se creó), y va también en los ajustes exportados
 // (.sanConfig.json).
-pub const VERSION_SAN: &str = "26.11";
+pub const VERSION_SAN: &str = "26.12";
 
 // Extensión de las bases de datos de SAN.
 pub const BD_EXTENSION: &str = "db";
@@ -24,6 +24,10 @@ pub const LINEAS_RUEDA: usize = 3;
 // Final del nombre de los ficheros de ajustes exportados
 // (Ajustes / Preferencias, botones Exportar e Importar).
 pub const AJUSTES_EXTENSION: &str = ".sanConfig.json";
+
+// Extensión de las ramas exportadas (Ctrl + e en
+// Estructura): "nombre.san.json", en la carpeta de san.
+pub const RAMA_EXTENSION: &str = ".san.json";
 
 // Valor de "programa" en los ficheros de ajustes: si no
 // es este, el fichero no es de san y no se importa.

@@ -24,12 +24,15 @@ use unicode_width::{
 };
 
 use crate::{
+    teclas,
     app::{
         AccionMarcar,
+        AreaTexto,
         Ajustes,
         AJUSTES_MAX_COLOR,
         BotonAjustes,
         ExportarAjustes,
+        ExportarRama,
         UsoSelector,
         COLORES_SELECTOR,
         COLUMNAS_SELECTOR,
@@ -66,6 +69,7 @@ use crate::{
     config::{
         obtener_ruta_san,
         AJUSTES_EXTENSION,
+        RAMA_EXTENSION,
         ANCHO_BARRA_SCROLL,
         AYUDA_ALTO,
         AYUDA_ANCHO,
@@ -534,12 +538,14 @@ pub fn draw(
         // Vista de la Nota: texto de la nota cargada con
         // Enter en Notas (vacío si no hay ninguna).
         //
+        let vista_activa = app.panel_activo == PanelActivo::VistaNota
+            && !moviendo
+            && app.nueva_nota.is_none()
+            && app.editar_titulo.is_none();
+
         let bloque_vista = crear_bloque(
             "Vista de la Nota",
-            app.panel_activo == PanelActivo::VistaNota
-                && !moviendo
-                && app.nueva_nota.is_none()
-                && app.editar_titulo.is_none(),
+            vista_activa,
             colores.vista_nota.estilo(),
         );
 
@@ -547,8 +553,44 @@ pub fn draw(
 
         frame.render_widget(bloque_vista, panel_vista_nota);
 
+        //
+        // El texto se dibuja como en el editor (cursor y
+        // selección, en solo lectura); el cursor solo se ve
+        // con el panel activo y sin otra ventana encima.
+        //
         if let Some(vista) = app.nota_vista.as_mut() {
-            draw_texto_vista(frame, vista, interior_vista);
+            //
+            // Al perder el foco se quita la selección, para
+            // que no se siga viendo.
+            //
+            if !vista_activa {
+                vista.area.ancla = None;
+            }
+
+            let zona_texto = Rect {
+                x: interior_vista.x + 2,
+                width: interior_vista.width.saturating_sub(2),
+                ..interior_vista
+            };
+
+            if zona_texto.width > 0 && zona_texto.height > 0 {
+                let cursor = dibujar_area_texto(
+                    frame,
+                    &mut vista.area,
+                    zona_texto,
+                    interior_vista,
+                    colores.vista_nota.estilo(),
+                );
+
+                let sin_ventanas = !app.ayuda_visible
+                    && app.buscar.is_none()
+                    && app.resultados.is_none()
+                    && app.marcar_notas.is_none();
+
+                if let (true, true, Some(posicion)) = (vista_activa, sin_ventanas, cursor) {
+                    frame.set_cursor_position(posicion);
+                }
+            }
         }
 
         draw_linea_fechas(frame, app, linea_fechas);
@@ -586,6 +628,10 @@ pub fn draw(
 
     if let Some(dialogo) = &app.formulario_bd {
         draw_formulario_bd(frame, estilo_info, dialogo);
+    }
+
+    if let Some(dialogo) = &app.exportar_rama {
+        draw_exportar_rama(frame, estilo_info, dialogo);
     }
 
     if let Some(ajustes) = app.ajustes.as_mut() {
@@ -733,6 +779,8 @@ fn spans_linea_inferior(
         Some((true, "Para guardar"))
     } else if app.formulario_bd.is_some() {
         Some((true, "Para crear"))
+    } else if app.exportar_rama.is_some() {
+        Some((false, "Para exportar"))
     } else if app.editar_titulo.is_some() {
         Some((false, "Para guardar"))
     } else {
@@ -782,7 +830,7 @@ fn spans_linea_inferior(
                     None => {}
                 }
 
-                spans.extend(atajo("Ctrl + a", "Aplicar"));
+                spans.extend(atajo(&teclas::APLICAR_AJUSTES.texto(), "Aplicar"));
                 spans.push(Span::raw(SEPARADOR));
                 spans.extend(atajo("Esc", "Volver"));
             }
@@ -815,7 +863,7 @@ fn spans_linea_inferior(
             spans.push(Span::raw(SEPARADOR));
             spans.extend(atajo("Enter", "Ir a la nota"));
             spans.push(Span::raw(SEPARADOR));
-            spans.extend(atajo("F8", "Nueva búsqueda"));
+            spans.extend(atajo(&teclas::BUSCAR.texto(), "Nueva búsqueda"));
             spans.push(Span::raw(SEPARADOR));
             spans.extend(atajo("Esc", "Volver"));
         }
@@ -832,7 +880,7 @@ fn spans_linea_inferior(
             if nota.descartar.is_none() {
                 spans.extend(atajo("Tab", "Para cambiar de campo"));
                 spans.push(Span::raw(SEPARADOR));
-                spans.extend(atajo("Ctrl + g", "Para guardar"));
+                spans.extend(atajo(&teclas::GUARDAR_NOTA.texto(), "Para guardar"));
                 spans.push(Span::raw(SEPARADOR));
                 spans.extend(atajo("Esc", "Para cancelar"));
             }
@@ -879,11 +927,11 @@ fn spans_linea_inferior(
                 // papelera no se duplica).
                 //
                 None => {
-                    spans.extend(atajo("Shift + t", "Trasladar"));
+                    spans.extend(atajo(&teclas::TRASLADAR_VARIAS.texto(), "Trasladar"));
                     spans.push(Span::raw(SEPARADOR));
 
                     if !app.notas_en_papelera() {
-                        spans.extend(atajo("Shift + d", "Duplicar"));
+                        spans.extend(atajo(&teclas::DUPLICAR_VARIAS.texto(), "Duplicar"));
                         spans.push(Span::raw(SEPARADOR));
                     }
 
@@ -941,22 +989,22 @@ fn spans_linea_inferior(
     }
 
     if app.mensaje.is_none() || !app.mensaje_solo {
-        spans.extend(atajo("Ctrl + a", "Ayuda"));
+        spans.extend(atajo(&teclas::AYUDA.texto(), "Ayuda"));
         spans.push(Span::raw(SEPARADOR));
-        spans.extend(atajo("Ctrl + n", "Nueva db"));
+        spans.extend(atajo(&teclas::NUEVA_BD.texto(), "Nueva db"));
         spans.push(Span::raw(SEPARADOR));
-        spans.extend(atajo("Ctrl + o", "Otra .db"));
+        spans.extend(atajo(&teclas::OTRA_BD.texto(), "Otra .db"));
         spans.push(Span::raw(SEPARADOR));
 
         //
         // Ajustes: solo con un .db abierto.
         //
         if app.titulo_bd.is_some() {
-            spans.extend(atajo("Ctrl + p", "Ajustes"));
+            spans.extend(atajo(&teclas::AJUSTES.texto(), "Ajustes"));
             spans.push(Span::raw(SEPARADOR));
         }
 
-        spans.extend(atajo("Ctrl + q", "Salir"));
+        spans.extend(atajo(&teclas::SALIR.texto(), "Salir"));
     }
 
     spans
@@ -1042,7 +1090,7 @@ fn atajo_inferior(
 //   Línea "▔" del mismo ancho que el título
 //   Ayuda de cada tecla
 //   (una línea en blanco)
-//   La búsqueda con F8 (AYUDA_BUSCAR), común a los tres
+//   La búsqueda con F8 (ayuda_buscar), común a los tres
 //   paneles, centrada
 //   (una línea en blanco)
 //   (Esc) Para volver
@@ -1364,7 +1412,9 @@ const AYUDA_AUTOR: &str = "san por BlackBitUser";
 // ayuda (autor, versión y licencia, "(Esc) Para volver").
 const AYUDA_PIE_SEPARACION: usize = 3;
 
-const AYUDA_BUSCAR: &str = "Con <F8> buscas notas por su título.";
+fn ayuda_buscar() -> String {
+    format!("Con <{}> buscas notas por su título.", teclas::BUSCAR.texto())
+}
 
 fn draw_pantalla_ayuda(
     frame: &mut Frame,
@@ -1379,7 +1429,7 @@ fn draw_pantalla_ayuda(
     //   - el título y su línea de "▔",
     //   - las ayudas, justo debajo (dos filas por debajo
     //     del título),
-    //   - AYUDA_BUSCAR, una fila en blanco y "(Esc) Para
+    //   - ayuda_buscar(), una fila en blanco y "(Esc) Para
     //     volver",
     //   - una en blanco sobre el borde inferior.
     //
@@ -1407,7 +1457,7 @@ fn draw_pantalla_ayuda(
         lineas.push(Line::default());
     }
 
-    lineas.push(Line::from(AYUDA_BUSCAR).centered());
+    lineas.push(Line::from(ayuda_buscar()).centered());
 
     lineas.push(Line::default());
 
@@ -1516,11 +1566,16 @@ fn draw_pantalla_ayuda(
 
 fn ayuda_panel(
     panel: PanelActivo,
-) -> (&'static str, Vec<&'static str>) {
+) -> (&'static str, Vec<String>) {
+
+    //
+    // Texto de un atajo de teclas.rs, entre "<" y ">".
+    //
+    let t = |tecla: teclas::Tecla| format!("<{}>", tecla.texto());
 
     let cambio_panel = [
-        "Para cambiar de panel usa la tecla <Tabulador>.",
-        "<Shift + Tabulador>, para volver al panel anterior.",
+        "Para cambiar de panel usa la tecla <Tabulador>.".to_string(),
+        "<Shift + Tabulador>, para volver al panel anterior.".to_string(),
     ];
 
     match panel {
@@ -1530,16 +1585,21 @@ fn ayuda_panel(
             let mut ayudas = cambio_panel.to_vec();
 
             ayudas.extend([
-                "Usa las teclas de cursor <arriba> y <abajo> para irte por las ramas.",
-                "Puedes usar las teclas... <Inicio>, <Fin>, <RePág> y <AvPág>.",
-                "Con <Enter> ves las notas de la rama en el panel Notas.",
-                "Con las teclas <+> y <-> expandes y contraes la rama.",
-                "Con la <barra espaciadora> alternas entre expandir y contraer la rama.",
-                "Con la tecla <Ins> añades una rama nueva dentro de la seleccionada.",
-                "<Ctrl + r> para editar el icono y el nombre de la rama.",
-                "Para eliminar una rama usa la tecla <Del>.",
-                "Con <Ctrl + t> trasladar ramas.",
-                "Puedes duplicar una rama con <Ctrl + d>.",
+                "Usa las teclas de cursor <arriba> y <abajo> para irte por las ramas.".to_string(),
+                "Puedes usar las teclas... <Inicio>, <Fin>, <RePág> y <AvPág>.".to_string(),
+                "Con <Enter> ves las notas de la rama en el panel Notas.".to_string(),
+                "Con las teclas <+> y <-> expandes y contraes la rama.".to_string(),
+                "Con la <barra espaciadora> alternas entre expandir y contraer la rama.".to_string(),
+                "Con la tecla <Ins> añades una rama nueva dentro de la seleccionada.".to_string(),
+                format!("{} para editar el icono y el nombre de la rama.", t(teclas::EDITAR)),
+                "Para eliminar una rama usa la tecla <Del>.".to_string(),
+                format!("Con {} trasladar ramas.", t(teclas::TRASLADAR)),
+                format!("Puedes duplicar una rama con {}.", t(teclas::DUPLICAR)),
+                format!(
+                    "Con {} exportas y con {} importas ramas y notas.",
+                    t(teclas::EXPORTAR_RAMA),
+                    t(teclas::IMPORTAR_RAMA)
+                ),
             ]);
 
             ("Panel estructura de árbol.", ayudas)
@@ -1550,17 +1610,17 @@ fn ayuda_panel(
             [
                 cambio_panel.as_slice(),
                 &[
-                    "Muévete por las notas con las teclas de cursor <arriba> y <abajo>.",
-                    "Puedes usar las teclas... <Inicio>, <Fin>, <RePág> y <AvPág>.",
-                    "Con <Ctrl + r> editas el título de la nota.",
-                    "Pulsa <Enter> para mostrar la nota en el panel inferior.",
-                    "La tecla <Ins> inserta una nueva nota.",
-                    "Para eliminar una nota utiliza la tecla <Del>.",
-                    "Con <Shift + Del> marcas varias notas para borrar.",
-                    "Mueve una nota con <Ctrl + t> a otra rama.",
-                    "<Shift + t> trasladas varias notas.",
-                    "Para duplicar una nota usa <Ctrl + d>.",
-                    "Y <Shift + d> para duplicar varias.",
+                    "Muévete por las notas con las teclas de cursor <arriba> y <abajo>.".to_string(),
+                    "Puedes usar las teclas... <Inicio>, <Fin>, <RePág> y <AvPág>.".to_string(),
+                    format!("Con {} editas el título de la nota.", t(teclas::EDITAR)),
+                    "Pulsa <Enter> para mostrar la nota en el panel inferior.".to_string(),
+                    "La tecla <Ins> inserta una nueva nota.".to_string(),
+                    "Para eliminar una nota utiliza la tecla <Del>.".to_string(),
+                    "Con <Shift + Del> marcas varias notas para borrar.".to_string(),
+                    format!("Mueve una nota con {} a otra rama.", t(teclas::TRASLADAR)),
+                    format!("{} trasladas varias notas.", t(teclas::TRASLADAR_VARIAS)),
+                    format!("Para duplicar una nota usa {}.", t(teclas::DUPLICAR)),
+                    format!("Y {} para duplicar varias.", t(teclas::DUPLICAR_VARIAS)),
                 ],
             ]
             .concat(),
@@ -1571,9 +1631,10 @@ fn ayuda_panel(
             [
                 cambio_panel.as_slice(),
                 &[
-                    "Con <Enter> editas la nota.",
-                    "Recorre la nota con las teclas de cursor <arriba> y <abajo>.",
-                    "Puedes usar las teclas... <Inicio>, <Fin>, <RePág> y <AvPág>.",
+                    "Con <Enter> editas la nota.".to_string(),
+                    "Recorre la nota con las teclas de cursor <arriba> y <abajo>.".to_string(),
+                    "Puedes usar las teclas... <Inicio>, <Fin>, <RePág> y <AvPág>.".to_string(),
+                    "También puedes seleccionar el texto que necesites y copiarlo con <Ctrl + c>.".to_string(),
                 ],
             ]
             .concat(),
@@ -2670,9 +2731,33 @@ fn draw_exportar_ajustes(
     estilo: Style,
     dialogo: &ExportarAjustes,
 ) {
-    let (nombre_spans, cursor) = campo_spans(&dialogo.nombre, EXPORTAR_ANCHO_NOMBRE, true);
+    draw_exportar(frame, estilo, " Exportar ajustes ", &dialogo.nombre, AJUSTES_EXTENSION);
+}
 
-    let extension = format!("] {}", AJUSTES_EXTENSION);
+//
+// Panel "Exportar rama" (Ctrl + e en Estructura): el
+// mismo que "Exportar ajustes", con la extensión
+// .san.json.
+//
+fn draw_exportar_rama(
+    frame: &mut Frame,
+    estilo: Style,
+    dialogo: &ExportarRama,
+) {
+    let titulo = format!(" Exportar rama '{}' ", dialogo.rama);
+    draw_exportar(frame, estilo, &titulo, &dialogo.nombre, RAMA_EXTENSION);
+}
+
+fn draw_exportar(
+    frame: &mut Frame,
+    estilo: Style,
+    titulo: &str,
+    nombre: &CampoTexto,
+    extension: &str,
+) {
+    let (nombre_spans, cursor) = campo_spans(nombre, EXPORTAR_ANCHO_NOMBRE, true);
+
+    let extension = format!("] {}", extension);
     let ancho = EXPORTAR_ETIQUETA.width() + 1 + EXPORTAR_ANCHO_NOMBRE + extension.width();
 
     //
@@ -2696,7 +2781,7 @@ fn draw_exportar_ajustes(
     );
 
     let bloque = Block::default()
-        .title(" Exportar ajustes ")
+        .title(recortar(titulo, ancho + 2 * AYUDA_MARGEN_HORIZONTAL as usize))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .padding(Padding::horizontal(AYUDA_MARGEN_HORIZONTAL));
@@ -2821,89 +2906,21 @@ fn draw_selector_color(
 const NUEVA_NOTA_ETIQUETA: &str = "Título ";
 const NUEVA_NOTA_FILA_TITULO: u16 = 0;
 
-fn draw_nueva_nota(
+// ======================================================
+// Texto de un AreaTexto (el de la nota) en `zona_texto`,
+// con la selección en vídeo inverso y, si no cabe, la
+// barra de scroll en `zona_barra`. Devuelve la posición
+// del cursor en pantalla si está a la vista. La usan el
+// editor de la nota y "Vista de la Nota" (solo lectura).
+// ======================================================
+
+fn dibujar_area_texto(
     frame: &mut Frame,
+    area: &mut AreaTexto,
+    zona_texto: Rect,
+    zona_barra: Rect,
     estilo: Style,
-    tamano: crate::database::EdicionNotas,
-    dialogo: &mut NuevaNota,
-) {
-    let caja = centrar(frame.area(), tamano.ancho, tamano.alto);
-
-    let bloque = Block::default()
-        .title(titulo_panel_nota(dialogo.id_nota.is_some()))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Double)
-        .padding(Padding::horizontal(1))
-        .style(estilo);
-
-    let interior = bloque.inner(caja);
-    let ancho = interior.width as usize;
-
-    //
-    // El campo ocupa el resto de la línea, entre [ y ].
-    //
-    let ancho_titulo = ancho
-        .saturating_sub(NUEVA_NOTA_ETIQUETA.width() + 2);
-
-    let (titulo_spans, cursor_titulo) = campo_spans(
-        &dialogo.titulo,
-        ancho_titulo,
-        dialogo.campo == CampoNota::Titulo,
-    );
-
-    let lineas = vec![
-        linea_campo(
-            format!("{}[", NUEVA_NOTA_ETIQUETA),
-            titulo_spans,
-            "]".to_string(),
-        ),
-    ];
-
-    limpiar_hueco(frame, caja, estilo);
-
-    frame.render_widget(
-        Paragraph::new(lineas).block(bloque),
-        caja,
-    );
-
-    //
-    // Línea "Nota" justo debajo del título, de borde a
-    // borde (encima de las dos columnas del borde).
-    //
-    if caja.width >= 2 && interior.height >= 2 {
-        let cabecera = "╟── Nota ";
-
-        let separador = format!(
-            "{}{}╢",
-            cabecera,
-            "─".repeat((caja.width as usize).saturating_sub(cabecera.width() + 1)),
-        );
-
-        frame.render_widget(
-            Paragraph::new(separador).style(estilo),
-            Rect {
-                x: caja.x,
-                y: interior.y + NUEVA_NOTA_FILA_TITULO + 1,
-                width: caja.width,
-                height: 1,
-            },
-        );
-    }
-
-    //
-    // Zona del texto: debajo de la línea "Nota", entre la
-    // columna de la barra (+ una de separación) y el borde
-    // derecho.
-    //
-    let zona_texto = Rect {
-        x: caja.x + 3,
-        y: caja.y + 3,
-        width: caja.width.saturating_sub(4),
-        height: caja.height.saturating_sub(4),
-    };
-
-    let area = &mut dialogo.texto;
-
+) -> Option<Position> {
     area.ancho = (zona_texto.width as usize).max(1);
     area.alto = (zona_texto.height as usize).max(1);
 
@@ -3008,13 +3025,110 @@ fn draw_nueva_nota(
                 .thumb_symbol("█")
                 .track_style(Style::new().dark_gray())
                 .thumb_style(Style::new().dark_gray()),
-            Rect {
-                x: caja.x + 1,
-                ..zona_texto
-            },
+            zona_barra,
             &mut estado_barra,
         );
     }
+
+    (zona_texto.height > 0 && cursor_visible).then(|| {
+        Position::new(
+            zona_texto.x + columna_cursor as u16,
+            zona_texto.y + (fila_cursor - area.desplazamiento) as u16,
+        )
+    })
+}
+
+fn draw_nueva_nota(
+    frame: &mut Frame,
+    estilo: Style,
+    tamano: crate::database::EdicionNotas,
+    dialogo: &mut NuevaNota,
+) {
+    let caja = centrar(frame.area(), tamano.ancho, tamano.alto);
+
+    let bloque = Block::default()
+        .title(titulo_panel_nota(dialogo.id_nota.is_some()))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .padding(Padding::horizontal(1))
+        .style(estilo);
+
+    let interior = bloque.inner(caja);
+    let ancho = interior.width as usize;
+
+    //
+    // El campo ocupa el resto de la línea, entre [ y ].
+    //
+    let ancho_titulo = ancho
+        .saturating_sub(NUEVA_NOTA_ETIQUETA.width() + 2);
+
+    let (titulo_spans, cursor_titulo) = campo_spans(
+        &dialogo.titulo,
+        ancho_titulo,
+        dialogo.campo == CampoNota::Titulo,
+    );
+
+    let lineas = vec![
+        linea_campo(
+            format!("{}[", NUEVA_NOTA_ETIQUETA),
+            titulo_spans,
+            "]".to_string(),
+        ),
+    ];
+
+    limpiar_hueco(frame, caja, estilo);
+
+    frame.render_widget(
+        Paragraph::new(lineas).block(bloque),
+        caja,
+    );
+
+    //
+    // Línea "Nota" justo debajo del título, de borde a
+    // borde (encima de las dos columnas del borde).
+    //
+    if caja.width >= 2 && interior.height >= 2 {
+        let cabecera = "╟── Nota ";
+
+        let separador = format!(
+            "{}{}╢",
+            cabecera,
+            "─".repeat((caja.width as usize).saturating_sub(cabecera.width() + 1)),
+        );
+
+        frame.render_widget(
+            Paragraph::new(separador).style(estilo),
+            Rect {
+                x: caja.x,
+                y: interior.y + NUEVA_NOTA_FILA_TITULO + 1,
+                width: caja.width,
+                height: 1,
+            },
+        );
+    }
+
+    //
+    // Zona del texto: debajo de la línea "Nota", entre la
+    // columna de la barra (+ una de separación) y el borde
+    // derecho.
+    //
+    let zona_texto = Rect {
+        x: caja.x + 3,
+        y: caja.y + 3,
+        width: caja.width.saturating_sub(4),
+        height: caja.height.saturating_sub(4),
+    };
+
+    let cursor_texto = dibujar_area_texto(
+        frame,
+        &mut dialogo.texto,
+        zona_texto,
+        Rect {
+            x: caja.x + 1,
+            ..zona_texto
+        },
+        estilo,
+    );
 
     match dialogo.campo {
         CampoNota::Titulo => {
@@ -3025,11 +3139,8 @@ fn draw_nueva_nota(
         }
 
         CampoNota::Texto => {
-            if zona_texto.height > 0 && cursor_visible {
-                frame.set_cursor_position(Position::new(
-                    zona_texto.x + columna_cursor as u16,
-                    zona_texto.y + (fila_cursor - area.desplazamiento) as u16,
-                ));
+            if let Some(posicion) = cursor_texto {
+                frame.set_cursor_position(posicion);
             }
         }
     }
@@ -3203,8 +3314,9 @@ fn linea_selector_bd(
 
 //
 // Textos del selector según su uso: abrir una base de
-// datos o importar ajustes (los .sanConfig.json, con la
-// fecha del fichero y su ruta en el recuadro).
+// datos, importar ajustes (los .sanConfig.json) o
+// importar una rama (los .san.json), estos dos con la
+// fecha del fichero y su ruta en el recuadro.
 //
 struct TextosSelector {
     titulo: &'static str,
@@ -3233,6 +3345,13 @@ fn textos_selector(uso: UsoSelector) -> TextosSelector {
             recuadro: SELECTOR_AJUSTES_TITULO_RUTA,
             enter: "Para importar",
             vacio: format!("No hay ningún fichero {} en la carpeta actual.", AJUSTES_EXTENSION),
+        },
+        UsoSelector::ImportarRama(_) => TextosSelector {
+            titulo: " Importar rama ",
+            fecha: SELECTOR_AJUSTES_TITULO_FECHA,
+            recuadro: SELECTOR_AJUSTES_TITULO_RUTA,
+            enter: "Para importar",
+            vacio: format!("No hay ningún fichero {} en la carpeta actual.", RAMA_EXTENSION),
         },
     }
 }

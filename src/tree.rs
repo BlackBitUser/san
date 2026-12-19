@@ -1084,6 +1084,598 @@ pub fn duplicar_rama(
 }
 
 // ======================================================
+// Exporta la rama `id_arbol` con todo lo que cuelga de
+// ella (ramas hijas y notas, de forma recursiva) al
+// fichero JSON `ruta` ("nombre.san.json"), creando la
+// carpeta si no existe y sobrescribiendo el fichero (el
+// aviso lo da quien llama). Devuelve cuántas ramas
+// (contando la exportada) y notas se han guardado.
+//
+//   {
+//     "programa": "san",
+//     "contenido": "rama",
+//     "version": "26.12",
+//     "exportada": "18.12.2026 16:30",
+//     "rama": {
+//       "icono": "📁",
+//       "nombre": "Recetas",
+//       "contraida": false,
+//       "notas": [
+//         { "titulo": "...", "texto": "...",
+//           "creada": "dd.mm.yyyy hh:mm",
+//           "modificada": "dd.mm.yyyy hh:mm" }
+//       ],
+//       "ramas": [ { ...igual que "rama"... } ]
+//     }
+//   }
+//
+// Sin los ID de la base de datos: al importar se crean
+// nuevos. 'Eliminadas' y lo que está en ella no se
+// exporta; desde 'root' se exporta todo menos la
+// papelera, y el fichero lleva además "raiz": true (al
+// importarlo no se crea una rama "root": se crea una con
+// el nombre del fichero, ver importar_rama).
+// ======================================================
+
+pub const EXPORTAR_CONTENIDO_RAMA: &str = "rama";
+
+pub fn exportar_rama(
+    id_arbol: i64,
+    ruta: &std::path::Path,
+) -> Result<(usize, usize), Box<dyn std::error::Error>> {
+
+    if id_arbol == ID_ARBOL_ELIMINADAS {
+        return Err("la rama 'Eliminadas' no se exporta".into());
+    }
+
+    let conn = database::abrir_conexion()?;
+
+    let en_papelera: bool = conn.query_row(
+        "
+        WITH RECURSIVE ANTECESORES(ID) AS (
+            SELECT ?1
+            UNION
+            SELECT A.ID_PADRE
+            FROM TB_ARBOL A
+            JOIN ANTECESORES X ON A.ID_ARBOL = X.ID
+            WHERE A.ID_PADRE IS NOT NULL
+        )
+        SELECT COUNT(*) > 0 FROM ANTECESORES WHERE ID = ?2
+        ",
+        (id_arbol, ID_ARBOL_ELIMINADAS),
+        |row| row.get(0),
+    )?;
+
+    if en_papelera {
+        return Err("las ramas de 'Eliminadas' no se exportan".into());
+    }
+
+    let mut ramas = 0;
+    let mut notas = 0;
+
+    let rama = rama_a_json(&conn, id_arbol, &mut ramas, &mut notas)?;
+
+    let mut raiz = serde_json::Map::new();
+    raiz.insert("programa".to_string(), config::AJUSTES_PROGRAMA.into());
+    raiz.insert("contenido".to_string(), EXPORTAR_CONTENIDO_RAMA.into());
+    raiz.insert("version".to_string(), config::VERSION_SAN.into());
+    raiz.insert("exportada".to_string(), database::fecha_actual(&conn)?.into());
+
+    if id_arbol == ID_ARBOL_ROOT {
+        raiz.insert("raiz".to_string(), true.into());
+    }
+
+    raiz.insert("rama".to_string(), rama);
+
+    let texto = serde_json::to_string_pretty(&serde_json::Value::Object(raiz))?;
+
+    if let Some(carpeta) = ruta.parent() {
+        std::fs::create_dir_all(carpeta)?;
+    }
+
+    std::fs::write(ruta, texto + "\n")?;
+
+    Ok((ramas, notas))
+}
+
+//
+// Una rama, sus notas y sus ramas hijas (las dos en el
+// orden en que se crearon, así al importar se crean en
+// el mismo orden), de forma recursiva. 'Eliminadas' se
+// salta.
+//
+fn rama_a_json(
+    conn: &Connection,
+    id_arbol: i64,
+    ramas: &mut usize,
+    notas: &mut usize,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+
+    let (icono, nombre, estado): (String, String, i64) = conn
+        .query_row(
+            "SELECT ICONO_RAMA, TEXTO_RAMA, ESTADO_RAMA FROM TB_ARBOL WHERE ID_ARBOL = ?1",
+            [id_arbol],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or("la rama ya no existe")?;
+
+    *ramas += 1;
+
+    let lista_notas: Vec<serde_json::Value> = {
+        let mut stmt = conn.prepare(
+            "
+            SELECT TITULO_NOTA, COALESCE(TEXTO_NOTA, ''),
+                   FECHA_CREADA_NOTA, FECHA_MODIFICADA_NOTA
+            FROM TB_NOTAS
+            WHERE ID_ARBOL = ?1
+            ORDER BY ID_NOTA
+            ",
+        )?;
+
+        let filas = stmt
+            .query_map([id_arbol], |row| {
+                let mut nota = serde_json::Map::new();
+                nota.insert("titulo".to_string(), row.get::<_, String>(0)?.into());
+                nota.insert("texto".to_string(), row.get::<_, String>(1)?.into());
+                nota.insert("creada".to_string(), row.get::<_, String>(2)?.into());
+                nota.insert("modificada".to_string(), row.get::<_, String>(3)?.into());
+                Ok(serde_json::Value::Object(nota))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        filas
+    };
+
+    *notas += lista_notas.len();
+
+    let hijas: Vec<i64> = {
+        let mut stmt = conn.prepare(
+            "SELECT ID_ARBOL FROM TB_ARBOL WHERE ID_PADRE = ?1 AND ID_ARBOL <> ?2 ORDER BY ID_ARBOL",
+        )?;
+
+        let filas = stmt
+            .query_map((id_arbol, ID_ARBOL_ELIMINADAS), |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        filas
+    };
+
+    let mut lista_ramas = Vec::new();
+
+    for hija in hijas {
+        lista_ramas.push(rama_a_json(conn, hija, ramas, notas)?);
+    }
+
+    let mut rama = serde_json::Map::new();
+    rama.insert("icono".to_string(), icono.into());
+    rama.insert("nombre".to_string(), nombre.into());
+    rama.insert("contraida".to_string(), (estado != 0).into());
+    rama.insert("notas".to_string(), serde_json::Value::Array(lista_notas));
+    rama.insert("ramas".to_string(), serde_json::Value::Array(lista_ramas));
+
+    Ok(serde_json::Value::Object(rama))
+}
+
+// ======================================================
+// Ramas de la base de datos de `conn` que corresponden a
+// `buscada` (parámetro --ramaID de la terminal): el
+// nombre
+// de la rama, con sus padres por delante si se quiere,
+// separados por el separador del sistema ("Comandos",
+// "Linux/Comandos" o "Linux\Comandos" en Windows). Sin
+// distinguir mayúsculas y sin tener en cuenta los puntos
+// y espacios del final de cada nombre ("Comandos." vale
+// por "Comandos"). La papelera, como si no existiese.
+//
+// Devuelve, para cada una, su ID_ARBOL y su ruta para
+// mostrarla (de la primera rama bajo 'root' hasta ella,
+// sin 'root'; la de 'root' es "root").
+// ======================================================
+
+//
+// Conexión de solo lectura a `ruta` (para --ramaID, que
+// solo consulta).
+//
+pub fn abrir_solo_lectura(
+    ruta: &std::path::Path,
+) -> Result<Connection, Box<dyn std::error::Error>> {
+
+    Ok(Connection::open_with_flags(
+        ruta,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?)
+}
+
+pub struct RamaBuscada {
+    pub id_arbol: i64,
+    pub ruta: String,
+}
+
+pub fn buscar_ramas(
+    conn: &Connection,
+    buscada: &str,
+) -> Result<Vec<RamaBuscada>, Box<dyn std::error::Error>> {
+
+    let comparable = |texto: &str| -> String {
+        texto
+            .trim()
+            .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+            .to_lowercase()
+    };
+
+    let partes: Vec<String> = buscada
+        .split(std::path::MAIN_SEPARATOR)
+        .map(comparable)
+        .filter(|parte| !parte.is_empty())
+        .collect();
+
+    if partes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let ramas = leer_ramas(conn)?;
+
+    let mut encontradas = Vec::new();
+
+    for &id in ramas.keys() {
+
+        let Some(cadena) = cadena_rama(&ramas, id) else {
+            continue;
+        };
+
+        let coincide = partes.len() <= cadena.len()
+            && partes
+                .iter()
+                .rev()
+                .zip(&cadena)
+                .all(|(parte, id)| comparable(&ramas[id].1) == *parte);
+
+        if coincide {
+            encontradas.push(RamaBuscada { id_arbol: id, ruta: ruta_rama(&ramas, &cadena) });
+        }
+    }
+
+    encontradas.sort_by(|a, b| a.ruta.to_lowercase().cmp(&b.ruta.to_lowercase()));
+
+    Ok(encontradas)
+}
+
+//
+// La rama `id_arbol` (parámetro --rama al exportar), con
+// su ruta para mostrarla, o None si no existe o está en
+// la papelera.
+//
+pub fn rama_por_id(
+    conn: &Connection,
+    id_arbol: i64,
+) -> Result<Option<RamaBuscada>, Box<dyn std::error::Error>> {
+
+    let ramas = leer_ramas(conn)?;
+
+    if !ramas.contains_key(&id_arbol) {
+        return Ok(None);
+    }
+
+    Ok(cadena_rama(&ramas, id_arbol)
+        .map(|cadena| RamaBuscada { id_arbol, ruta: ruta_rama(&ramas, &cadena) }))
+}
+
+//
+// Todas las ramas: ID_ARBOL -> (ID_PADRE, nombre).
+//
+type Ramas = HashMap<i64, (Option<i64>, String)>;
+
+fn leer_ramas(conn: &Connection) -> Result<Ramas, Box<dyn std::error::Error>> {
+    let mut stmt = conn.prepare("SELECT ID_ARBOL, ID_PADRE, TEXTO_RAMA FROM TB_ARBOL")?;
+
+    let ramas = stmt
+        .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+        .collect::<Result<_, _>>()?;
+
+    Ok(ramas)
+}
+
+//
+// La rama `id` y sus antecesores, de ella hacia 'root'
+// (con un límite por si hubiese un ciclo). None si está
+// en la papelera.
+//
+fn cadena_rama(ramas: &Ramas, id: i64) -> Option<Vec<i64>> {
+    let mut cadena: Vec<i64> = vec![id];
+    let mut actual = id;
+
+    while let Some(Some(padre)) = ramas.get(&actual).map(|rama| rama.0) {
+        if cadena.len() > ramas.len() {
+            break;
+        }
+        cadena.push(padre);
+        actual = padre;
+    }
+
+    (!cadena.contains(&ID_ARBOL_ELIMINADAS)).then_some(cadena)
+}
+
+//
+// Ruta para mostrar: de la primera rama bajo 'root' hasta
+// ella, sin 'root' ("Linux/Comandos"); la de 'root' es
+// "root".
+//
+fn ruta_rama(ramas: &Ramas, cadena: &[i64]) -> String {
+    if cadena.len() == 1 {
+        return ramas[&cadena[0]].1.clone();
+    }
+
+    cadena
+        .iter()
+        .rev()
+        .filter(|&&id| id != ID_ARBOL_ROOT)
+        .map(|id| ramas[id].1.as_str())
+        .collect::<Vec<_>>()
+        .join(&std::path::MAIN_SEPARATOR.to_string())
+}
+
+// ======================================================
+// Importa el fichero `ruta` (exportado con Ctrl + e, ver
+// exportar_rama) dentro de la rama `id_destino`: crea la
+// rama con todo su contenido, con ID nuevos y
+// conservando iconos, estado (contraída o no) y fechas
+// de las notas. Los nombres pueden repetirse. Si el
+// fichero es de 'root' ("raiz": true), se crea una rama
+// con el nombre del fichero sin la extensión (con el
+// icono de las ramas nuevas, abierta) y su contenido va
+// dentro. El destino no puede ser
+// 'Eliminadas' ni estar en ella. Todo en una única
+// transacción: o se importa entero o nada.
+//
+// Devuelve la rama creada, su nombre y cuántas ramas
+// (contando ella) y notas se han creado.
+// ======================================================
+
+pub struct RamaImportada {
+    pub id_arbol: i64,
+    pub nombre: String,
+    pub ramas: usize,
+    pub notas: usize,
+}
+
+pub fn importar_rama(
+    ruta: &std::path::Path,
+    id_destino: i64,
+) -> Result<RamaImportada, Box<dyn std::error::Error>> {
+
+    let texto = std::fs::read_to_string(ruta)
+        .map_err(|e| format!("no se puede leer el fichero ({})", e))?;
+
+    let raiz: serde_json::Value = serde_json::from_str(&texto)
+        .map_err(|_| "el fichero no es un JSON válido")?;
+
+    if raiz.get("programa").and_then(|v| v.as_str()) != Some(config::AJUSTES_PROGRAMA)
+        || raiz.get("contenido").and_then(|v| v.as_str()) != Some(EXPORTAR_CONTENIDO_RAMA)
+    {
+        return Err("el fichero no es una rama exportada de san".into());
+    }
+
+    let rama = raiz
+        .get("rama")
+        .filter(|v| v.is_object())
+        .ok_or("el fichero no tiene ninguna rama")?;
+
+    let es_raiz = raiz.get("raiz").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let mut conn = database::abrir_conexion()?;
+
+    let tx = conn.transaction()?;
+
+    let existe: bool = tx.query_row(
+        "SELECT COUNT(*) > 0 FROM TB_ARBOL WHERE ID_ARBOL = ?1",
+        [id_destino],
+        |row| row.get(0),
+    )?;
+
+    if !existe {
+        return Err("la rama de destino ya no existe".into());
+    }
+
+    let en_papelera: bool = tx.query_row(
+        "
+        WITH RECURSIVE ANTECESORES(ID) AS (
+            SELECT ?1
+            UNION
+            SELECT A.ID_PADRE
+            FROM TB_ARBOL A
+            JOIN ANTECESORES X ON A.ID_ARBOL = X.ID
+            WHERE A.ID_PADRE IS NOT NULL
+        )
+        SELECT COUNT(*) > 0 FROM ANTECESORES WHERE ID = ?2
+        ",
+        (id_destino, ID_ARBOL_ELIMINADAS),
+        |row| row.get(0),
+    )?;
+
+    if en_papelera {
+        return Err("no se puede importar en la papelera".into());
+    }
+
+    let fecha = database::fecha_actual(&tx)?;
+
+    let mut resultado = RamaImportada {
+        id_arbol: id_destino,
+        nombre: texto_json(rama, "nombre"),
+        ramas: 0,
+        notas: 0,
+    };
+
+    if es_raiz {
+        //
+        // "Copia.san.json" -> rama "Copia".
+        //
+        let nombre = database::nombre_fichero(ruta)
+            .strip_suffix(config::RAMA_EXTENSION)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        if nombre.is_empty() {
+            return Err("el fichero no tiene nombre".into());
+        }
+
+        tx.execute(
+            "INSERT INTO TB_ARBOL (ID_PADRE, ICONO_RAMA, TEXTO_RAMA) VALUES (?1, ?2, ?3)",
+            (id_destino, config::ICONO_RAMA_NUEVA, &nombre),
+        )?;
+
+        resultado.id_arbol = tx.last_insert_rowid();
+        resultado.nombre = nombre;
+        resultado.ramas += 1;
+
+        importar_contenido(&tx, rama, resultado.id_arbol, &fecha, &mut resultado)?;
+    } else {
+        resultado.id_arbol = importar_json(&tx, rama, id_destino, &fecha, &mut resultado)?;
+    }
+
+    database::marcar_actualizacion(&tx)?;
+
+    tx.commit()?;
+
+    Ok(resultado)
+}
+
+// Texto de `clave` en `valor`, o "" si no está.
+fn texto_json(valor: &serde_json::Value, clave: &str) -> String {
+    valor
+        .get(clave)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+//
+// Crea la rama `rama` (del JSON) colgando de `id_padre`
+// y, dentro, su contenido. Devuelve su ID_ARBOL. Sin
+// nombre no vale; un icono que no vale pasa a ser el de
+// las ramas nuevas.
+//
+fn importar_json(
+    tx: &Connection,
+    rama: &serde_json::Value,
+    id_padre: i64,
+    fecha: &str,
+    resultado: &mut RamaImportada,
+) -> Result<i64, Box<dyn std::error::Error>> {
+
+    let nombre = texto_json(rama, "nombre").trim().to_string();
+
+    if nombre.is_empty() {
+        return Err("hay una rama sin nombre".into());
+    }
+
+    let icono = normalizar_icono(&texto_json(rama, "icono"))
+        .unwrap_or_else(|| config::ICONO_RAMA_NUEVA.to_string());
+
+    let contraida = rama.get("contraida").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    tx.execute(
+        "
+        INSERT INTO TB_ARBOL
+        (
+            ID_PADRE,
+            ICONO_RAMA,
+            TEXTO_RAMA,
+            ESTADO_RAMA
+        )
+        VALUES
+        (
+            ?1,
+            ?2,
+            ?3,
+            ?4
+        )
+        ",
+        (id_padre, &icono, &nombre, contraida as i64),
+    )?;
+
+    let id_arbol = tx.last_insert_rowid();
+
+    resultado.ramas += 1;
+
+    importar_contenido(tx, rama, id_arbol, fecha, resultado)?;
+
+    Ok(id_arbol)
+}
+
+//
+// Notas y ramas hijas de `rama` (del JSON) dentro de
+// `id_arbol`. Una nota sin título no vale; sin fechas,
+// lleva la de ahora.
+//
+fn importar_contenido(
+    tx: &Connection,
+    rama: &serde_json::Value,
+    id_arbol: i64,
+    fecha: &str,
+    resultado: &mut RamaImportada,
+) -> Result<(), Box<dyn std::error::Error>> {
+
+    let lista = |clave: &str| -> Vec<serde_json::Value> {
+        rama.get(clave)
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    for nota in lista("notas") {
+        let titulo = texto_json(&nota, "titulo").trim().to_string();
+
+        if titulo.is_empty() {
+            return Err("hay una nota sin título".into());
+        }
+
+        let fecha_de = |clave: &str| {
+            let valor = texto_json(&nota, clave);
+            if valor.is_empty() { fecha.to_string() } else { valor }
+        };
+
+        tx.execute(
+            "
+            INSERT INTO TB_NOTAS
+            (
+                ID_ARBOL,
+                TITULO_NOTA,
+                TEXTO_NOTA,
+                FECHA_CREADA_NOTA,
+                FECHA_MODIFICADA_NOTA
+            )
+            VALUES
+            (
+                ?1,
+                ?2,
+                ?3,
+                ?4,
+                ?5
+            )
+            ",
+            (
+                id_arbol,
+                &titulo,
+                texto_json(&nota, "texto"),
+                fecha_de("creada"),
+                fecha_de("modificada"),
+            ),
+        )?;
+
+        resultado.notas += 1;
+    }
+
+    for hija in lista("ramas") {
+        importar_json(tx, &hija, id_arbol, fecha, resultado)?;
+    }
+
+    Ok(())
+}
+
+// ======================================================
 // Inserta una nota nueva en la rama `id_arbol` y devuelve
 // su ID_NOTA. Las dos fechas son la fecha y hora actuales
 // ("dd.mm.yyyy hh:mm"). La rama debe existir y no estar
